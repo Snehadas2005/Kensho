@@ -39,22 +39,22 @@ Kensho is a local-first, polyglot AI engineering assistant built to help open-so
 ### 1. Interactive RGB Repository Architecture Canvas
 *Explore folders, subfolders, and files with zoom/pan controls, sketch-style toggle, focus-folder filtering, and semantic RGB layer color coding.*
 
-![Interactive RGB Architecture Canvas](docs/images/arch-file.jpg)
+![Interactive RGB Architecture Canvas](docs/images/arch-file.png)
 
 ### 2. File Summary, Extracted Keywords & Sample Follow-Up Questions
 *Clicking any file on the canvas displays its plain-English summary, symbol keywords, and one-click sample questions that send directly to Dora.*
 
-![File Summary and Keywords](docs/images/summary-file.jpg)
+![File Summary and Keywords](docs/images/summary-file.png)
 
 ### 3. Contextual Sample Questions & Instant Guider Feedback
 *Inspecting a file surfaces tailored conceptual questions alongside Dora's explanation, file pointers, and next-step guiding prompt.*
 
-![Sample Questions and Dora Response](docs/images/sample-quest.jpg)
+![Sample Questions and Dora Response](docs/images/sample-quest.png)
 
 ### 4. Dora · Agentic Repository Guider Tab
 *Ask easy or deep architectural questions across the repository and receive grounded explanations, file pointers, and guiding questions without direct code solutions.*
 
-![Dora Agentic Repository Guider](docs/images/dora-guider.jpg)
+![Dora Agentic Repository Guider](docs/images/dora-guider.png)
 
 ---
 
@@ -141,7 +141,7 @@ Kensho/
 │   └── Dockerfile.go                # Isolated Go test sandbox image
 │
 ├── docs/
-│   └── images/                      # README screenshots (arch-file.jpg, summary-file.jpg, etc.)
+│   └── images/                      # README screenshots (arch-file.png, summary-file.png, etc.)
 │
 ├── tests/
 │   ├── test_sandbox.py              # Container isolation & timeout tests
