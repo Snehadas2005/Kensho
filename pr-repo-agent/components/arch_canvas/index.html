@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Kensho architecture canvas</title>
+<style>
+  :root {
+    --page: #FFFFFF;
+    --bg: #FAFBFD;
+    --dot: #D5DAE3;
+    --bar: #F3F5F9;
+    --bd: #DDE1E8;
+    --tx: #1F2937;
+    --mut: #6B7280;
+    --accent: #F97316;
+    --btn: #FFFFFF;
+  }
+  body.dark {
+    --page: #14161B;
+    --bg: #14161B;
+    --dot: #272B34;
+    --bar: #1B1E25;
+    --bd: #2E333D;
+    --tx: #E5E7EB;
+    --mut: #9CA3AF;
+    --btn: #232731;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--tx); }
+
+  #shell {
+    width: 100%;
+    border: 1px solid var(--bd);
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+  }
+  #bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 12px; background: var(--bar); border-bottom: 1px solid var(--bd);
+    font-size: 12px; user-select: none; color: var(--mut);
+  }
+  #ctrl { display: flex; align-items: center; gap: 6px; }
+  #ctrl button {
+    border: 1px solid var(--bd); background: var(--btn); color: var(--tx);
+    border-radius: 7px; min-width: 28px; height: 26px; padding: 0 9px;
+    font-size: 13px; cursor: pointer; line-height: 1;
+  }
+  #ctrl button:hover { border-color: var(--accent); color: var(--accent); }
+  #zl { min-width: 44px; text-align: center; color: var(--tx); font-variant-numeric: tabular-nums; }
+
+  #vp {
+    position: relative; flex: 1; overflow: hidden; cursor: grab; touch-action: none;
+    background-color: var(--bg);
+    background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+  #vp.grab { cursor: grabbing; }
+  #stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+  #stage svg { display: block; max-width: none !important; }
+
+  #msg {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--mut); font-size: 13px; pointer-events: none; text-align: center; padding: 20px;
+  }
+
+  /* clickable file nodes */
+  #stage g.k-file { cursor: pointer; transition: filter .12s ease; }
+  #stage g.k-file:hover { filter: brightness(1.05) drop-shadow(0 3px 8px rgba(0,0,0,.28)); }
+  #stage g.k-file.k-sel, #stage g.k-file.k-sel:hover {
+    filter: drop-shadow(0 0 2px var(--accent)) drop-shadow(0 0 6px var(--accent)) drop-shadow(0 0 14px var(--accent));
+  }
+    #stage .edgePaths path, #stage .flowchart-link { stroke-linecap: round; }
+</style>
+</head>
+<body>
+<div id="shell">
+  <div id="bar">
+    <span id="hint">Drag to pan · Ctrl/⌘ + scroll to zoom · Click a file</span>
+    <div id="ctrl">
+      <button type="button" id="zo" title="Zoom out">−</button>
+      <span id="zl">100%</span>
+      <button type="button" id="zi" title="Zoom in">+</button>
+      <button type="button" id="fit" title="Fit diagram to view">Fit</button>
+      <button type="button" id="one" title="Actual size">100%</button>
+    </div>
+  </div>
+  <div id="vp">
+    <div id="stage"></div>
+    <div id="msg">Rendering…</div>
+  </div>
+</div>
+
+<script type="module">
+  // ---- Streamlit component protocol (no build step needed) ----
+  const send = (type, data = {}) =>
+    window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+
+  const $ = (id) => document.getElementById(id);
+  const shell = $("shell"), vp = $("vp"), stage = $("stage"), msg = $("msg"), zl = $("zl");
+
+  let mermaid = null;
+  try {
+    mermaid = (await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs")).default;
+  } catch (err) {
+    msg.textContent = "Could not load Mermaid from the CDN. Check your network connection.";
+  }
+
+  // ---- pan / zoom state ----
+  const MIN = 0.15, MAX = 4;
+  let scale = 1, tx = 0, ty = 0, W = 0, H = 0;
+  let lastKey = "", token = 0, nodeMap = {}, selected = "";
+
+  function apply() {
+    stage.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+    zl.textContent = Math.round(scale * 100) + "%";
+  }
+  function fit() {
+    if (!W || !H) return;
+    const vw = vp.clientWidth, vh = vp.clientHeight;
+    scale = Math.min(vw / W, vh / H) * 0.94;
+    scale = Math.max(MIN, Math.min(1.15, scale));
+    tx = (vw - W * scale) / 2;
+    ty = (vh - H * scale) / 2;
+    apply();
+  }
+  function zoomAt(factor, cx, cy) {
+    const next = Math.max(MIN, Math.min(MAX, scale * factor));
+    const k = next / scale;
+    tx = cx - (cx - tx) * k;
+    ty = cy - (cy - ty) * k;
+    scale = next;
+    apply();
+  }
+  const center = () => [vp.clientWidth / 2, vp.clientHeight / 2];
+
+  $("zi").onclick = () => zoomAt(1.2, ...center());
+  $("zo").onclick = () => zoomAt(1 / 1.2, ...center());
+  $("fit").onclick = fit;
+  $("one").onclick = () => { zoomAt(1 / scale, ...center()); };
+
+  vp.addEventListener("wheel", (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;       // plain scroll still scrolls the page
+    e.preventDefault();
+    const r = vp.getBoundingClientRect();
+    zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+
+  // drag to pan; a press that barely moves counts as a click
+  let drag = null, moved = 0;
+  vp.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, tx, ty };
+    moved = 0;
+    vp.classList.add("grab");
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    moved = Math.max(moved, Math.hypot(dx, dy));
+    tx = drag.tx + dx;
+    ty = drag.ty + dy;
+    apply();
+  });
+  window.addEventListener("pointerup", (e) => {
+    const wasDrag = drag && moved >= 5;
+    drag = null;
+    vp.classList.remove("grab");
+    if (wasDrag) return;
+    const g = e.target && e.target.closest ? e.target.closest("g.k-file") : null;
+    if (g && g.dataset.path) choose(g.dataset.path);
+  });
+
+  function applySelection(path) {
+    selected = path || "";
+    stage.querySelectorAll("g.k-file").forEach((g) => {
+      g.classList.toggle("k-sel", !!selected && g.dataset.path === selected);
+    });
+  }
+  function choose(path) {
+    applySelection(path);
+    send("streamlit:setComponentValue", { value: { path, ts: Date.now() }, dataType: "json" });
+  }
+
+  function mermaidConfig(a) {
+    const dark = a.mode === "dark";
+    return {
+      startOnLoad: false,
+      securityLevel: "loose",
+      theme: "base",
+      look: a.sketch ? "handDrawn" : "classic",
+      handDrawnSeed: 7,
+      fontFamily: 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+      themeVariables: {
+        fontSize: "14px",
+        lineColor: a.edge,
+        textColor: dark ? "#E5E7EB" : "#1F2937",
+        primaryTextColor: dark ? "#E5E7EB" : "#1F2937",
+        background: "transparent",
+      },
+      flowchart: { curve: "basis", htmlLabels: true, useMaxWidth: false, nodeSpacing: 26, rankSpacing: 58, padding: 12 },
+    };
+  }
+
+  async function draw(a) {
+    const mine = ++token;
+    msg.style.display = "flex";
+    msg.textContent = "Rendering…";
+    try {
+      mermaid.initialize(mermaidConfig(a));
+      const { svg } = await mermaid.render("kensho-arch-" + mine, a.code);
+      if (mine !== token) return;
+      stage.innerHTML = svg;
+      const el = stage.querySelector("svg");
+      const vb = el.viewBox && el.viewBox.baseVal;
+      W = (vb && vb.width) || el.getBoundingClientRect().width;
+      H = (vb && vb.height) || el.getBoundingClientRect().height;
+      el.setAttribute("width", W);
+      el.setAttribute("height", H);
+
+      nodeMap = a.nodes || {};
+      // Mermaid ids look like "<renderId>-flowchart-F12-34" (classic and sketch looks alike)
+      stage.querySelectorAll("g[id]").forEach((g) => {
+        const m = /flowchart-(.+?)-\d+$/.exec(g.id || "");
+        const path = m ? nodeMap[m[1]] : null;
+        if (!path) return;
+        g.dataset.path = path;
+        g.classList.add("k-file");
+        const t = document.createElementNS("http://www.w3.org/2000/svg", "title");
+        t.textContent = path;
+        g.appendChild(t);
+      });
+      applySelection(a.selected);
+      msg.style.display = "none";
+      fit();
+    } catch (err) {
+      msg.style.display = "flex";
+      msg.textContent = "Could not render the diagram: " + (err && err.message ? err.message : err);
+    }
+  }
+
+  window.addEventListener("message", async (ev) => {
+    if (!ev.data || ev.data.type !== "streamlit:render") return;
+    const a = ev.data.args || {};
+    document.body.classList.toggle("dark", a.mode === "dark");
+    const h = a.height || 560;
+    shell.style.height = h - 4 + "px";
+    send("streamlit:setFrameHeight", { height: h });
+    if (!mermaid) return;
+    const key = [a.mode, a.sketch, a.edge, a.code].join("|");
+    if (key !== lastKey) {
+      lastKey = key;
+      await draw(a);
+    } else {
+      applySelection(a.selected);
+    }
+  });
+
+  window.addEventListener("resize", () => { if (W) fit(); });
+  send("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

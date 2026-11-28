@@ -16,18 +16,17 @@ from core.graph import build_triage_graph
 from core.schemas import ContributorProfile
 from core.stack_detector import StackSpec
 from core.arch_graph import (
-    RGB_LAYERS, 
-    build_repo_summary, 
-    build_repo_tree, 
-    build_sample_file_questions, 
-    get_file_summary_and_keywords
+    RGB_LAYERS,
+    build_repo_mermaid,
+    build_repo_summary,
+    build_repo_tree,
+    get_file_summary_and_keywords,
 )
 from core.auth_guard import (
     check_run_permission,
     get_active_actor,
     record_run_claim,
 )
-from core.arch_canvas import render_interactive_arch_canvas
 from core.guider_agent import ask_guider
 
 
@@ -130,19 +129,6 @@ def runtime_stack(repo_map: dict) -> str:
     if not stack:
         stack = {m.get("language") for m in repo_map.get("modules", []) if isinstance(m, dict) and m.get("language")}
     return ", ".join(sorted(as_list(list(stack) if not isinstance(stack, (str, list)) else stack)))
-
-
-def build_sample_file_questions(info) -> list[str]:
-    """Starter questions for the Guider, based on the selected file's name and keywords."""
-    kws = list(getattr(info, "keywords", None) or [])[:3]
-    name = getattr(info, "name", None) or getattr(info, "path", "this file")
-    qs = [
-        f"What is the role of {name} in this repo?",
-        f"Which other files does {name} depend on or interact with?",
-    ]
-    if kws:
-        qs.append(f"What does '{kws[0]}' mean in {name}?")
-    return qs
 
 
 # ---------- Mermaid diagram renderer ----------
@@ -327,7 +313,251 @@ def render_mermaid_diagram(mermaid_code: str, *, mode: str = "light", height: in
     </body>
     </html>
     """
-    components.html(html_doc, height=height, scrolling=False)
+    html_doc = html_doc.strip()
+    if hasattr(st, "iframe"):  # newer Streamlit: components.html is deprecated
+        st.iframe(html_doc, height=height)
+    else:
+        components.html(html_doc, height=height, scrolling=False)
+
+
+# ---------- Architecture canvas (Mermaid tree, click-to-inspect) ----------
+_ARCH_COMPONENT_DIR = Path(__file__).resolve().parent / "components" / "arch_canvas"
+_ARCH_CANVAS = (
+    components.declare_component("kensho_arch_canvas", path=str(_ARCH_COMPONENT_DIR))
+    if (_ARCH_COMPONENT_DIR / "index.html").is_file()
+    else None
+)
+
+# Folders get warmer and deeper as they nest: amber -> orange -> burnt orange -> rust.
+_FOLDER_BASES = ["#F59E0B", "#F97316", "#EA580C", "#C2410C"]
+# Used only when a layer's own colour in RGB_LAYERS can't be parsed.
+_LAYER_FALLBACKS = ["#3B82F6", "#EF4444", "#22C55E", "#8B5CF6", "#06B6D4", "#EC4899"]
+
+
+def _hex(color, fallback: str) -> str:
+    """Normalise '#abc', '#aabbcc', 'rgb(1,2,3)' or (1, 2, 3) to '#RRGGBB'."""
+    s = str(color or "").strip()
+    m = re.fullmatch(r"#([0-9a-fA-F]{6})", s)
+    if m:
+        return "#" + m.group(1).upper()
+    m = re.fullmatch(r"#([0-9a-fA-F]{3})", s)
+    if m:
+        return "#" + "".join(ch * 2 for ch in m.group(1)).upper()
+    nums = re.findall(r"\d+(?:\.\d+)?", s)
+    if len(nums) >= 3 and (s.lower().startswith("rgb") or "," in s):
+        r, g, b = (max(0, min(255, int(float(n)))) for n in nums[:3])
+        return f"#{r:02X}{g:02X}{b:02X}"
+    return fallback
+
+
+def _mix(a: str, b: str, t: float) -> str:
+    """Blend colour a toward colour b by t (0..1)."""
+    ca = [int(a[i : i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i : i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x * (1 - t) + y * t):02X}" for x, y in zip(ca, cb))
+
+
+def _arch_colors(mode: str) -> dict:
+    dark = mode == "dark"
+    return {
+        "edge": "#94A3B8" if dark else "#64748B",
+        "text": "#E5E7EB" if dark else "#1F2937",
+        "root_fill": "#334155" if dark else "#1E293B",
+        "root_stroke": "#64748B" if dark else "#0F172A",
+        "tint_to": "#14161B" if dark else "#FFFFFF",
+        "tint": 0.72 if dark else 0.84,
+    }
+
+
+def _layer_bases() -> dict[str, str]:
+    """Stroke colour per RGB layer key, taken from RGB_LAYERS."""
+    return {
+        key: _hex((meta or {}).get("rgb"), _LAYER_FALLBACKS[i % len(_LAYER_FALLBACKS)])
+        for i, (key, meta) in enumerate(RGB_LAYERS.items())
+    }
+
+
+def _build_arch_flow(
+    repo_tree: dict,
+    focus_node: dict | None,
+    *,
+    mode: str,
+    files_per_folder: int = 8,
+    max_nodes: int = 150,
+) -> tuple[str, dict, dict]:
+    """Repo tree -> (mermaid code, {node_id: file_path}, stats). Top-down, like a file-tree poster."""
+    c = _arch_colors(mode)
+    bases = _layer_bases()
+    layer_cls = {key: f"lyr{i}" for i, key in enumerate(RGB_LAYERS)}
+    default_cls = layer_cls.get("core") or next(iter(layer_cls.values()), "lyr0")
+    max_depth = 6 if focus_node else 3
+
+    lines = ["flowchart TB"]
+    members: dict[str, list[str]] = {}
+    node_map: dict[str, str] = {}
+    stats = {"folders": 0, "files": 0, "hidden": 0}
+    counter = {"n": 0}
+
+    def new_id(prefix: str) -> str:
+        counter["n"] += 1
+        return f"{prefix}{counter['n']}"
+
+    def tag(node_id: str, cls: str) -> None:
+        members.setdefault(cls, []).append(node_id)
+
+    def add_more(parent: str, text: str) -> None:
+        mid = new_id("M")
+        lines.append(f'    {mid}["{_safe_mermaid_label(text, 30)}"]')
+        lines.append(f"    {parent} --> {mid}")
+        tag(mid, "more")
+
+    def add_files(node: dict, parent: str) -> None:
+        files = list(node.get("files") or [])
+        for f in files[:files_per_folder]:
+            if counter["n"] >= max_nodes:
+                stats["hidden"] += 1
+                continue
+            path = f.get("path") or f.get("name")
+            if not path:
+                continue
+            fid = new_id("F")
+            lines.append(f'    {fid}["📄 {_safe_mermaid_label(f.get("name") or path, 26)}"]')
+            lines.append(f"    {parent} --> {fid}")
+            tag(fid, layer_cls.get(f.get("layer", "core"), default_cls))
+            node_map[fid] = path
+            stats["files"] += 1
+        rest = len(files) - files_per_folder
+        if rest > 0:
+            stats["hidden"] += rest
+            if counter["n"] < max_nodes:
+                add_more(parent, f"+ {rest} more files")
+
+    def add_folders(node: dict, parent: str, depth: int) -> None:
+        subs = list(node.get("subfolders") or [])
+        if subs and depth >= max_depth:
+            stats["hidden"] += len(subs)
+            add_more(parent, f"+ {len(subs)} folders")
+            return
+        for sub in subs:
+            if counter["n"] >= max_nodes:
+                stats["hidden"] += 1
+                continue
+            did = new_id("D")
+            lines.append(f'    {did}["📁 {_safe_mermaid_label(sub.get("name") or sub.get("path"), 26)}"]')
+            lines.append(f"    {parent} --> {did}")
+            tag(did, f"dir{min(depth, len(_FOLDER_BASES) - 1)}")
+            stats["folders"] += 1
+            walk(sub, did, depth + 1, files_first=True)
+
+    def walk(node: dict, parent: str, depth: int, files_first: bool) -> None:
+        if files_first:
+            add_files(node, parent)
+            add_folders(node, parent, depth)
+        else:
+            add_folders(node, parent, depth)
+            add_files(node, parent)
+
+    source = focus_node or repo_tree
+    root_label = (focus_node.get("path") if focus_node else None) or "Repository Root"
+    lines.append(f'    R0(["📁 {_safe_mermaid_label(root_label, 30)}"])')
+    tag("R0", "root")
+    walk(source, "R0", 0, files_first=False)  # root: folders first, loose files last
+
+    # --- colour grading ---
+    tint = lambda base: _mix(base, c["tint_to"], c["tint"])  # noqa: E731
+    lines.append(f"    classDef root fill:{c['root_fill']},stroke:{c['root_stroke']},color:#FFFFFF,stroke-width:2.5px")
+    for i, base in enumerate(_FOLDER_BASES):
+        lines.append(f"    classDef dir{i} fill:{tint(base)},stroke:{base},color:{c['text']},stroke-width:2.5px")
+    for key, cls in layer_cls.items():
+        base = bases[key]
+        lines.append(f"    classDef {cls} fill:{tint(base)},stroke:{base},color:{c['text']},stroke-width:1.8px")
+    lines.append(f"    classDef more fill:transparent,stroke:{c['edge']},color:{c['edge']},stroke-dasharray:4 3")
+    for cls, ids in members.items():
+        lines.append(f"    class {','.join(ids)} {cls}")
+    return "\n".join(lines), node_map, stats
+
+
+def _flatten_files(node: dict) -> list[str]:
+    out = [f.get("path") for f in node.get("files") or [] if f.get("path")]
+    for sub in node.get("subfolders") or []:
+        out.extend(_flatten_files(sub))
+    return out
+
+
+def arch_canvas_view(code: str, node_map: dict, *, mode: str, sketch: bool, selected: str | None, height: int):
+    """Interactive canvas (returns the clicked file) or a static fallback if the component is missing."""
+    if _ARCH_CANVAS is None:
+        st.warning("`components/arch_canvas/index.html` not found. Showing a static diagram; pick files from the list below.")
+        render_mermaid_diagram(code, mode=mode, height=height)
+        return None
+    return _ARCH_CANVAS(
+        code=code,
+        nodes=node_map,
+        mode=mode,
+        sketch=bool(sketch),
+        selected=selected or "",
+        height=height,
+        edge=_arch_colors(mode)["edge"],
+        key="arch_canvas",
+        default=None,
+    )
+
+
+# ---------- File details + Dora (Repo Guider) helpers ----------
+def _cached_file_info(path: str):
+    cache = st.session_state.setdefault("_file_info_cache", {})
+    ck = f"{REPO_DIR}::{path}"
+    if ck not in cache:
+        cache[ck] = get_file_summary_and_keywords(REPO_DIR, path, use_llm=True)
+    return cache[ck]
+
+
+def build_followup_questions(info) -> list[str]:
+    """Follow-ups that always name the selected file, phrased so Dora answers with hints."""
+    name = getattr(info, "name", None) or Path(info.path).name
+    kws = [k for k in (getattr(info, "keywords", None) or []) if k][:2]
+    qs = [
+        f"In plain words, what job does {name} do in this repo?",
+        f"Which files should I read first to see how {name} fits in?",
+    ]
+    qs += [f"What does '{kw}' mean inside {name}, and where should I look for it?" for kw in kws]
+    qs.append(f"If something breaks in {name}, where would I start investigating?")
+    return qs[:5]
+
+
+def _hints_only(text: str) -> str:
+    """Dora gives hints and pointers, never code. Strip any fenced code that slips through."""
+    note = "_(Dora keeps code out of her hints. Open the file and trace it yourself.)_"
+    t = re.sub(r"```.*?```", note, text or "", flags=re.S)
+    return re.sub(r"```.*$", note, t, flags=re.S)
+
+
+def _ask_dora(question: str, file_path: str | None) -> None:
+    with st.spinner("Dora is looking through the repo…"):
+        reply = ask_guider(
+            REPO_DIR,
+            question,
+            repo_map=repo_map,
+            selected_file=file_path,
+            use_llm=True,
+        )
+    st.session_state["last_guider_reply"] = reply.to_dict()
+    st.session_state["last_guider_question"] = question
+    st.session_state["last_guider_file"] = file_path
+
+
+def _render_dora_reply(data: dict) -> None:
+    st.markdown(_hints_only(data.get("simple_explanation", "")))
+    ptrs = data.get("where_to_look") or []
+    if ptrs:
+        items = "".join(f"<li><code>{ui.esc(p)}</code></li>" for p in ptrs)
+        st.markdown('<div class="k-line"><b>Where to look next</b></div>', unsafe_allow_html=True)
+        st.markdown(f'<ul class="k-list">{items}</ul>', unsafe_allow_html=True)
+    if data.get("guiding_question"):
+        st.markdown(
+            ui.banner_html("warn", "Guiding Question", _hints_only(data["guiding_question"])),
+            unsafe_allow_html=True,
+        )
 
 
 # ---------- state defaults & CLI handoff ----------
@@ -567,7 +797,7 @@ st.markdown(
     tab_arch,
     tab_guider,
 ) = st.tabs(
-    ["Triage", "Test", "Sandbox", "Report", "Similar PRs", "Profile", "Architecture", "Guider Search"]
+    ["Triage", "Test", "Sandbox", "Report", "Similar PRs", "Profile", "Architecture", "Dora · Repo Guider"]
 )
 
 with tab_triage:
@@ -592,23 +822,18 @@ with tab_triage:
     st.markdown(state.get("hypothesis") or "—")
 
     st.markdown('<div class="k-line"><b>Issue Flow</b></div>', unsafe_allow_html=True)
-    raw_issue_mermaid = state.get("issue_flowchart_mermaid")
-    if not raw_issue_mermaid:
-        def _clean_lbl(s: str, lim: int = 38) -> str:
-            t = re.sub(r"[\[\]\(\)\{\}<>\"`]", " ", str(s or ""))
-            t = re.sub(r"\s+", " ", t).strip()
-            return (t[: lim - 1] + "…") if len(t) > lim else (t or "Step")
-
-        n1 = _clean_lbl(f"#{state.get('item_number', '?')} {state.get('title', '')}", 34)
-        n2 = _clean_lbl(suspects[0] if suspects else (subdir or "target module"), 34)
-        n3 = _clean_lbl(state.get("hypothesis") or "Trace bug condition", 38)
-        raw_issue_mermaid = (
+    issue_mermaid = state.get("issue_flowchart_mermaid")
+    if not issue_mermaid:
+        item_lbl = _safe_mermaid_label(f"Issue {state.get('item_number', '?')} {state.get('title', '')}", 36)
+        target_lbl = _safe_mermaid_label(suspects[0] if suspects else (subdir or "target module"), 36)
+        hyp_lbl = _safe_mermaid_label(state.get("hypothesis") or "Trace bug condition", 40)
+        issue_mermaid = (
             "flowchart LR\n"
-            f'    A["{n1}"] --> B["{n2}"]\n'
-            f'    B --> C["{n3}"]\n'
-            '    C --> D["Sandbox Repro & Judge"]'
+            f'    N1["{item_lbl}"] --> N2["{target_lbl}"]\n'
+            f'    N2 --> N3["{hyp_lbl}"]\n'
+            '    N3 --> N4["Sandbox Repro and Judge"]'
         )
-    render_mermaid_diagram(raw_issue_mermaid, mode=mode, height=270)
+    render_mermaid_diagram(issue_mermaid, mode=mode, height=260)
 
     models = pick(state, "models", "models_used", "model_telemetry")
     if models:
@@ -707,112 +932,131 @@ with tab_profile:
         if profile.updated_at:
             st.markdown(f'<div class="k-line k-muted">Last updated {ui.esc(profile.updated_at)} · last merged PR synced: #{ui.esc(profile.last_synced_pr or "—")}</div>', unsafe_allow_html=True)
 
-# ---------- Architecture (RGB explorer + whole-repo summary) ----------
+# ---------- Architecture (tree canvas + file details + Dora follow-ups) ----------
 with tab_arch:
-    st.markdown('<div class="k-line"><b>RGB Layer Legend</b></div>', unsafe_allow_html=True)
-    legend_html = "".join(
-        f'<span class="k-chip" style="border-color:{meta["rgb"]}; background:{meta["bg_rgba"]};">'
-        f'{ui.esc(meta["label"])}</span>'
-        for meta in RGB_LAYERS.values()
+    # Legend: folders (graded orange) + one chip per RGB layer
+    legend_html = (
+        '<span class="k-chip" style="border-color:#F59E0B; background:rgba(245,158,11,.16);">📁 Folder</span>'
+        + "".join(
+            f'<span class="k-chip" style="border-color:{meta["rgb"]}; background:{meta["bg_rgba"]};">'
+            f'📄 {ui.esc(meta["label"])}</span>'
+            for meta in RGB_LAYERS.values()
+        )
     )
+    st.markdown('<div class="k-line"><b>Legend</b></div>', unsafe_allow_html=True)
     st.markdown(f"<div>{legend_html}</div>", unsafe_allow_html=True)
 
     repo_tree = build_repo_tree(REPO_DIR, repo_map=repo_map)
-    clicked_file = render_interactive_arch_canvas(
-        repo_tree,
-        selected_file=st.session_state.get("arch_selected_file"),
-        mode=mode,
-        height=500,
-    )
-    if clicked_file:
-        st.session_state["arch_selected_file"] = clicked_file
+    top_folders = repo_tree.get("subfolders") or []
 
-    chosen_file = st.session_state.get("arch_selected_file")
-    if chosen_file:
-        info = get_file_summary_and_keywords(REPO_DIR, chosen_file, use_llm=True)
-        f_meta = RGB_LAYERS.get(info.layer, RGB_LAYERS["core"])
-        fill_col = f_meta["dark_fill"] if mode == "dark" else f_meta["light_fill"]
-        txt_col = f_meta["dark_text"] if mode == "dark" else f_meta["light_text"]
-
-        st.markdown('<div class="k-line"><b>File Summary &amp; Keywords</b></div>', unsafe_allow_html=True)
-        st.markdown(
-            f'<div class="k-banner" style="border-color:{f_meta["rgb"]}; background:{fill_col}; color:{txt_col};">'
-            f'<div class="k-banner-title"><b>{ui.esc(info.path)}</b> · {ui.esc(f_meta["label"])}</div>'
-            f'<div class="k-banner-body">{ui.esc(info.summary)}</div>'
-            f"</div>",
-            unsafe_allow_html=True,
+    c_focus, c_sketch, c_files = st.columns([2, 1, 1.4])
+    with c_focus:
+        selected_folder = st.selectbox(
+            "Focus folder",
+            ["(All top-level folders)"] + [f["path"] for f in top_folders],
+            key="arch_focus_folder",
         )
-        kw_chips = "".join(f'<span class="k-chip">{ui.esc(k)}</span>' for k in info.keywords) or '<span class="k-muted">—</span>'
-        st.markdown(f'<div class="k-line"><b>Keywords:</b> {kw_chips}</div>', unsafe_allow_html=True)
+    with c_sketch:
+        sketch = st.checkbox("Sketch style", value=True, key="arch_sketch", help="Hand-drawn look, like a whiteboard.")
+    with c_files:
+        files_per_folder = st.slider("Files shown per folder", 3, 30, 8, key="arch_files_per_folder")
 
-        follow_ups = build_sample_file_questions(info)
-        st.markdown('<div class="k-line"><b>Follow-Up Questions</b></div>', unsafe_allow_html=True)
-        for q_idx, q_text in enumerate(follow_ups):
-            if st.button(f"💬 {q_text}", key=f"followup_q_{q_idx}_{info.path}", use_container_width=True):
-                st.session_state["guider_prefill"] = q_text
-                reply = ask_guider(
-                    REPO_DIR,
-                    q_text,
-                    repo_map=repo_map,
-                    selected_file=info.path,
-                    use_llm=True,
-                )
-                st.session_state["last_guider_reply"] = reply.to_dict()
-                st.session_state["last_guider_question"] = q_text
+    focus_arg = None if selected_folder == "(All top-level folders)" else selected_folder
+    focus_node = next((f for f in top_folders if f["path"] == focus_arg), None)
 
-        active_q = st.session_state.get("last_guider_question")
-        active_ans = st.session_state.get("last_guider_reply")
-        if active_ans and active_q in follow_ups:
-            st.markdown('<div class="k-line"><b>Dora Response</b></div>', unsafe_allow_html=True)
-            st.markdown(active_ans["simple_explanation"])
-            if active_ans.get("guiding_question"):
+    flow_code, node_map, flow_stats = _build_arch_flow(
+        repo_tree, focus_node, mode=mode, files_per_folder=files_per_folder
+    )
+    st.markdown(
+        f'<div class="k-line k-muted">{flow_stats["folders"]} folders · {flow_stats["files"]} files shown'
+        + (f' · {flow_stats["hidden"]} hidden (raise "Files shown per folder" or focus a folder)' if flow_stats["hidden"] else "")
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
+    click = arch_canvas_view(
+        flow_code,
+        node_map,
+        mode=mode,
+        sketch=sketch,
+        selected=st.session_state.get("arch_selected_file"),
+        height=560,
+    )
+    if isinstance(click, dict) and click.get("path") and click.get("ts") != st.session_state.get("_arch_click_ts"):
+        st.session_state["_arch_click_ts"] = click["ts"]
+        st.session_state["arch_selected_file"] = click["path"]
+
+    with st.expander("Browse files as a list"):
+        all_files = _flatten_files(focus_node or repo_tree)
+        picked = st.selectbox("File", ["—"] + all_files, key="arch_file_picker")
+        if picked != "—" and picked != st.session_state.get("_arch_picker_prev"):
+            st.session_state["_arch_picker_prev"] = picked
+            st.session_state["arch_selected_file"] = picked
+
+    # ----- Details live OUTSIDE the canvas -----
+    st.markdown("---")
+    chosen_file = st.session_state.get("arch_selected_file")
+    if not chosen_file:
+        st.info("Click any file on the canvas to see its summary, keywords, and follow-up questions for Dora.")
+    else:
+        info = _cached_file_info(chosen_file)
+        f_meta = RGB_LAYERS.get(info.layer, RGB_LAYERS["core"])
+        col_info, col_dora = st.columns([1, 1])
+
+        with col_info:
+            st.markdown('<div class="k-line"><b>File Summary &amp; Keywords</b></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="k-banner" style="border-color:{f_meta["rgb"]}; background:{f_meta["bg_rgba"]}; color:var(--text);">'
+                f'<div class="k-banner-title"><b>{ui.esc(info.path)}</b> · {ui.esc(f_meta["label"])}</div>'
+                f'<div class="k-banner-body">{ui.esc(info.summary)}</div>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            kw_chips = "".join(f'<span class="k-chip">{ui.esc(k)}</span>' for k in info.keywords) or '<span class="k-muted">—</span>'
+            st.markdown(f'<div class="k-line"><b>Keywords:</b> {kw_chips}</div>', unsafe_allow_html=True)
+
+        with col_dora:
+            st.markdown(
+                '<div class="k-line"><b>Ask Dora about this file</b> '
+                '<span class="k-muted">(Repo Guider · hints and pointers, no code answers)</span></div>',
+                unsafe_allow_html=True,
+            )
+            for idx, q_text in enumerate(build_followup_questions(info)):
+                if st.button(f"💡 {q_text}", key=f"followup_{idx}_{info.path}", use_container_width=True):
+                    st.session_state["guider_query_input"] = q_text  # also prefill the Dora tab
+                    _ask_dora(q_text, info.path)
+
+            if st.session_state.get("last_guider_reply") and st.session_state.get("last_guider_file") == info.path:
                 st.markdown(
-                    ui.banner_html("warn", "Guiding Question", active_ans["guiding_question"]),
+                    f'<div class="k-line"><b>Dora says</b> <span class="k-muted">— {ui.esc(st.session_state.get("last_guider_question", ""))}</span></div>',
                     unsafe_allow_html=True,
                 )
+                _render_dora_reply(st.session_state["last_guider_reply"])
 
     repo_summary = build_repo_summary(repo_tree, repo_map=repo_map)
     st.markdown('<div class="k-line"><b>Whole-Repository Summary</b></div>', unsafe_allow_html=True)
     st.markdown(repo_summary["narrative"])
 
-# ---------- Guider Search ----------
+# ---------- Dora (Repo Guider) ----------
 with tab_guider:
     st.markdown(
-        '<div class="k-line"><b>Dora (Repo Guider)</b> '
-        '<span class="k-muted">(plain explanations, file pointers &amp; hints — no direct code solutions)</span></div>',
+        '<div class="k-line"><b>Dora · Agentic Repository Guider</b> '
+        '<span class="k-muted">(plain explanations, file pointers &amp; hints — never direct code solutions)</span></div>',
         unsafe_allow_html=True,
     )
+    ctx_file = st.session_state.get("arch_selected_file")
+    if ctx_file:
+        st.markdown(f'<div class="k-line k-muted">Context file: <code>{ui.esc(ctx_file)}</code> (from the Architecture tab)</div>', unsafe_allow_html=True)
+
     guider_q = st.text_input(
         "Ask about a folder, workflow, or keyword in this repo",
         placeholder="e.g., What does WorkspaceKind mean, or how does backend validation connect to handlers?",
         key="guider_query_input",
     )
-
     if st.button("Ask Dora", type="primary", key="run_guider_btn") and guider_q.strip():
-        with st.spinner("Thinking through the codebase structure…"):
-            reply = ask_guider(
-                REPO_DIR,
-                guider_q,
-                repo_map=repo_map,
-                selected_file=st.session_state.get("arch_selected_file"),
-                use_llm=True,
-            )
-            st.session_state["last_guider_reply"] = reply.to_dict()
-            st.session_state["last_guider_question"] = guider_q
+        _ask_dora(guider_q, ctx_file)
 
     last_reply = st.session_state.get("last_guider_reply")
     if last_reply:
         st.markdown('<div class="k-line"><b>Simple Explanation</b></div>', unsafe_allow_html=True)
-        st.markdown(last_reply["simple_explanation"])
-
-        ptrs = last_reply.get("where_to_look") or []
-        if ptrs:
-            ptr_items = "".join(f"<li><code>{ui.esc(p)}</code></li>" for p in ptrs)
-            st.markdown('<div class="k-line"><b>Where to Look Next</b></div>', unsafe_allow_html=True)
-            st.markdown(f'<ul class="k-list">{ptr_items}</ul>', unsafe_allow_html=True)
-
-        if last_reply.get("guiding_question"):
-            st.markdown(
-                ui.banner_html("warn", "Guiding Question", last_reply["guiding_question"]),
-                unsafe_allow_html=True,
-            )
+        _render_dora_reply(last_reply)
