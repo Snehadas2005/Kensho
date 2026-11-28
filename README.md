@@ -10,7 +10,6 @@ Kensho is a local-first, polyglot AI engineering assistant built to help open-so
 
 - [Key Capabilities](#key-capabilities)
 - [Visual Tour (`v3` Screenshots)](#visual-tour-v3-screenshots)
-- [How Agentic AI & Generative AI Work in Kensho](#how-agentic-ai--generative-ai-work-in-kensho)
 - [System Architecture](#system-architecture)
 - [Project Structure](#project-structure)
 - [Technologies Used](#technologies-used)
@@ -55,19 +54,6 @@ Kensho is a local-first, polyglot AI engineering assistant built to help open-so
 *Ask easy or deep architectural questions across the repository and receive grounded explanations, file pointers, and guiding questions without direct code solutions.*
 
 ![Dora Agentic Repository Guider](docs/images/dora-guider.png)
-
----
-
-## How Agentic AI & Generative AI Work in Kensho
-
-Kensho combines **deterministic static tooling** (AST parsing, Git diff/blame, `ripgrep`/codebase search, Docker tar-stream execution) with **bounded Generative AI agents**:
-
-| Subsystem | Agent / Module | How GenAI & Agentic AI Are Used | Guardrails & Grounding |
-| --- | --- | --- | --- |
-| **Issue & PR Reproduction Loop** | `core/graph.py` (`LangGraph`) | Stateful 4-node cyclic graph (**Triage** $\rightarrow$ **Explorer/Coder** $\rightarrow$ **Docker Sandbox** $\rightarrow$ **Judge**) that inspects diffs/issues, drafts reproduction tests, reads container `stderr`, and iteratively repairs broken test scripts. | Pydantic structured outputs (`core/schemas.py`), Qodo-style diff noise filtering (`*.pb.go`, lockfiles), `--network none` Docker isolation, and bounded retry limits. |
-| **Dora · Repository Guider** | `core/guider_agent.py` | Multi-step evidence-gathering agent that resolves target files, extracts real function/class/type symbols, searches callers via `grep_codebase`, and synthesizes plain-English explanations + follow-up guiding questions. | **No-Solution Guardrail:** System prompt + regex post-processor strips fenced code blocks (` ``` `) and direct patch language so Dora mentors rather than handing out issue fixes. |
-| **File Summary & Keyword Extractor** | `core/arch_graph.py` | Extracts structural symbols locally and uses structured LLM calls to produce concise 1–2 sentence file summaries and domain keywords on click. | Content-hashed / mtime-keyed local caching in `.kensho/arch_cache.json` to avoid redundant token usage. |
-| **LLM Router & Telemetry** | `core/llm.py` | Routes structured and text prompts across configured providers (Gemini, Groq, OpenAI-compatible endpoints) with automatic model failover and per-node token/latency tracking. | Strict schema validation and graceful deterministic fallbacks when API keys are offline. |
 
 ---
 
