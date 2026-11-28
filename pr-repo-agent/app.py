@@ -6,6 +6,7 @@ import urllib.request
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 import ui_theme as ui
 from core import __version__
@@ -14,6 +15,21 @@ from core.github_client import fetch_github_item
 from core.graph import build_triage_graph
 from core.schemas import ContributorProfile
 from core.stack_detector import StackSpec
+from core.arch_graph import (
+    RGB_LAYERS, 
+    build_repo_summary, 
+    build_repo_tree, 
+    build_sample_file_questions, 
+    get_file_summary_and_keywords
+)
+from core.auth_guard import (
+    check_run_permission,
+    get_active_actor,
+    record_run_claim,
+)
+from core.arch_canvas import render_interactive_arch_canvas
+from core.guider_agent import ask_guider
+
 
 _app_dir = Path(__file__).resolve().parent
 _logo_path = next(
@@ -116,6 +132,204 @@ def runtime_stack(repo_map: dict) -> str:
     return ", ".join(sorted(as_list(list(stack) if not isinstance(stack, (str, list)) else stack)))
 
 
+def build_sample_file_questions(info) -> list[str]:
+    """Starter questions for the Guider, based on the selected file's name and keywords."""
+    kws = list(getattr(info, "keywords", None) or [])[:3]
+    name = getattr(info, "name", None) or getattr(info, "path", "this file")
+    qs = [
+        f"What is the role of {name} in this repo?",
+        f"Which other files does {name} depend on or interact with?",
+    ]
+    if kws:
+        qs.append(f"What does '{kws[0]}' mean in {name}?")
+    return qs
+
+
+# ---------- Mermaid diagram renderer ----------
+def _safe_mermaid_label(text: str, max_len: int = 48) -> str:
+    cleaned = re.sub(r"[\[\]\(\)\{\}<>\"`#&]", " ", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned or "Node"
+
+
+def render_mermaid_diagram(mermaid_code: str, *, mode: str = "light", height: int = 420) -> None:
+    """Renders Mermaid inside a full-width pan & zoom viewport with cursor drag and +/- controls."""
+    code = (mermaid_code or "").strip()
+    if not code:
+        st.info("No Mermaid flowchart available for this view yet.")
+        return
+
+    mermaid_theme = "dark" if mode == "dark" else "default"
+    bg_color = "#18181B" if mode == "dark" else "#FFFFFF"
+    toolbar_bg = "#242429" if mode == "dark" else "#F4F6F9"
+    border_color = "#3A3A3A" if mode == "dark" else "#D9D9D9"
+    text_color = "#F3F4F6" if mode == "dark" else "#111827"
+    escaped = code.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    html_doc = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <style>
+        * {{ box-sizing: border-box; }}
+        body {{
+          margin: 0;
+          padding: 0;
+          background: transparent;
+          font-family: sans-serif;
+          color: {text_color};
+        }}
+        .k-graph-shell {{
+          width: 100%;
+          height: {height - 16}px;
+          border: 1px solid {border_color};
+          border-radius: 10px;
+          background: {bg_color};
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
+        }}
+        .k-graph-bar {{
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 6px 10px;
+          background: {toolbar_bg};
+          border-bottom: 1px solid {border_color};
+          font-size: 12px;
+          user-select: none;
+        }}
+        .k-graph-controls {{
+          display: flex;
+          gap: 6px;
+          align-items: center;
+        }}
+        .k-graph-controls button {{
+          border: 1px solid {border_color};
+          background: {bg_color};
+          color: {text_color};
+          border-radius: 6px;
+          padding: 2px 9px;
+          font-size: 12px;
+          cursor: pointer;
+        }}
+        .k-graph-controls button:hover {{
+          opacity: 0.85;
+        }}
+        .k-graph-viewport {{
+          flex: 1;
+          width: 100%;
+          overflow: hidden;
+          cursor: grab;
+          position: relative;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }}
+        .k-graph-viewport.dragging {{
+          cursor: grabbing;
+        }}
+        .k-graph-stage {{
+          transform-origin: center center;
+          transition: transform 0.08s ease-out;
+          width: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }}
+        .mermaid {{
+          width: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }}
+        .mermaid svg {{
+          max-width: 100% !important;
+          height: auto;
+        }}
+      </style>
+    </head>
+    <body>
+      <div class="k-graph-shell">
+        <div class="k-graph-bar">
+          <span>Drag canvas to pan · Use buttons to zoom</span>
+          <div class="k-graph-controls">
+            <button type="button" id="zoom-out">−</button>
+            <span id="zoom-label">100%</span>
+            <button type="button" id="zoom-in">+</button>
+            <button type="button" id="zoom-reset">Reset</button>
+          </div>
+        </div>
+        <div class="k-graph-viewport" id="viewport">
+          <div class="k-graph-stage" id="stage">
+            <pre class="mermaid">{escaped}</pre>
+          </div>
+        </div>
+      </div>
+      <script type="module">
+        import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+        mermaid.initialize({{ startOnLoad: true, theme: '{mermaid_theme}', securityLevel: 'loose' }});
+      </script>
+      <script>
+        const viewport = document.getElementById('viewport');
+        const stage = document.getElementById('stage');
+        const label = document.getElementById('zoom-label');
+        let scale = 1.0;
+        let tx = 0;
+        let ty = 0;
+        let dragging = false;
+        let startX = 0;
+        let startY = 0;
+
+        function applyTransform() {{
+          stage.style.transform = `translate(${{tx}}px, ${{ty}}px) scale(${{scale}})`;
+          label.textContent = `${{Math.round(scale * 100)}}%`;
+        }}
+
+        function stopDrag() {{
+          dragging = false;
+          viewport.classList.remove('dragging');
+        }}
+
+        document.getElementById('zoom-in').addEventListener('click', () => {{
+          scale = Math.min(2.5, +(scale + 0.15).toFixed(2));
+          applyTransform();
+        }});
+        document.getElementById('zoom-out').addEventListener('click', () => {{
+          scale = Math.max(0.5, +(scale - 0.15).toFixed(2));
+          applyTransform();
+        }});
+        document.getElementById('zoom-reset').addEventListener('click', () => {{
+          scale = 1.0; tx = 0; ty = 0;
+          applyTransform();
+        }});
+
+        viewport.addEventListener('mousedown', (e) => {{
+          if (e.target.tagName === 'BUTTON') return;
+          dragging = true;
+          startX = e.clientX - tx;
+          startY = e.clientY - ty;
+          viewport.classList.add('dragging');
+        }});
+        window.addEventListener('mousemove', (e) => {{
+          if (!dragging) return;
+          tx = e.clientX - startX;
+          ty = e.clientY - startY;
+          applyTransform();
+        }});
+        window.addEventListener('mouseup', stopDrag);
+        document.addEventListener('mouseleave', stopDrag);
+        window.addEventListener('blur', stopDrag);
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_doc, height=height, scrolling=False)
+
+
 # ---------- state defaults & CLI handoff ----------
 # A pending request written by `git kensho issue <n>` / `pr <n>` always takes precedence.
 if PENDING_RUN_PATH.exists():
@@ -169,7 +383,6 @@ if STACK_PATH.is_file():
     except Exception:  # noqa: BLE001
         stack_spec = None
 
-
 # ---------- Sidebar ----------
 with st.sidebar:
     mode = ui.theme_toggle("Theme")
@@ -196,6 +409,10 @@ with st.sidebar:
         return f'<div class="k-meta-row"><span>{ui.esc(label)}</span><b>{ui.esc(value)}</b></div>'
 
     rows = [row("GitHub user", f"@{user}" if user else "unknown")]
+
+    actor = get_active_actor(REPO_DIR, github_token=token)
+    rows.append(row("Role", f"{actor.role} ({actor.source})"))
+
     if ctx.get("upstream") and ctx.get("origin"):
         rows.append(row("Fork → Upstream", f"{ctx['origin']} → {ctx['upstream']}"))
     elif ctx.get("origin"):
@@ -222,6 +439,13 @@ st.markdown(ui.build_css(mode), unsafe_allow_html=True)
 # ---------- Agent ----------
 def run_agent() -> dict | None:
     """Runs the graph, streaming node progress into the UI. Returns final state or None on failure."""
+    actor = get_active_actor(REPO_DIR, github_token=os.environ.get("GITHUB_TOKEN", ""))
+    perm = check_run_permission(REPO_DIR, actor, item_type, int(item_number))
+    if not perm.allowed:
+        st.warning(f"🔒 {perm.reason}")
+        return None
+    record_run_claim(REPO_DIR, actor, item_type, int(item_number), status="running")
+
     try:
         with st.status("Running agent loop…", expanded=True) as status:
             st.write(f"Fetching {item_type} #{int(item_number)} from {repo_name}…")
@@ -333,8 +557,17 @@ st.markdown(
 )
 
 # ---------- Tabs ----------
-tab_triage, tab_test, tab_sandbox, tab_report, tab_similar, tab_profile = st.tabs(
-    ["Triage", "Test", "Sandbox", "Report", "Similar PRs", "Profile"]
+(
+    tab_triage,
+    tab_test,
+    tab_sandbox,
+    tab_report,
+    tab_similar,
+    tab_profile,
+    tab_arch,
+    tab_guider,
+) = st.tabs(
+    ["Triage", "Test", "Sandbox", "Report", "Similar PRs", "Profile", "Architecture", "Guider Search"]
 )
 
 with tab_triage:
@@ -357,6 +590,25 @@ with tab_triage:
 
     st.markdown('<div class="k-line"><b>Hypothesis</b></div>', unsafe_allow_html=True)
     st.markdown(state.get("hypothesis") or "—")
+
+    st.markdown('<div class="k-line"><b>Issue Flow</b></div>', unsafe_allow_html=True)
+    raw_issue_mermaid = state.get("issue_flowchart_mermaid")
+    if not raw_issue_mermaid:
+        def _clean_lbl(s: str, lim: int = 38) -> str:
+            t = re.sub(r"[\[\]\(\)\{\}<>\"`]", " ", str(s or ""))
+            t = re.sub(r"\s+", " ", t).strip()
+            return (t[: lim - 1] + "…") if len(t) > lim else (t or "Step")
+
+        n1 = _clean_lbl(f"#{state.get('item_number', '?')} {state.get('title', '')}", 34)
+        n2 = _clean_lbl(suspects[0] if suspects else (subdir or "target module"), 34)
+        n3 = _clean_lbl(state.get("hypothesis") or "Trace bug condition", 38)
+        raw_issue_mermaid = (
+            "flowchart LR\n"
+            f'    A["{n1}"] --> B["{n2}"]\n'
+            f'    B --> C["{n3}"]\n'
+            '    C --> D["Sandbox Repro & Judge"]'
+        )
+    render_mermaid_diagram(raw_issue_mermaid, mode=mode, height=270)
 
     models = pick(state, "models", "models_used", "model_telemetry")
     if models:
@@ -454,3 +706,113 @@ with tab_profile:
                 st.markdown('<div class="k-list k-muted">Nothing learned yet. Run <code>git kensho profile --sync</code> after you merge a PR.</div>', unsafe_allow_html=True)
         if profile.updated_at:
             st.markdown(f'<div class="k-line k-muted">Last updated {ui.esc(profile.updated_at)} · last merged PR synced: #{ui.esc(profile.last_synced_pr or "—")}</div>', unsafe_allow_html=True)
+
+# ---------- Architecture (RGB explorer + whole-repo summary) ----------
+with tab_arch:
+    st.markdown('<div class="k-line"><b>RGB Layer Legend</b></div>', unsafe_allow_html=True)
+    legend_html = "".join(
+        f'<span class="k-chip" style="border-color:{meta["rgb"]}; background:{meta["bg_rgba"]};">'
+        f'{ui.esc(meta["label"])}</span>'
+        for meta in RGB_LAYERS.values()
+    )
+    st.markdown(f"<div>{legend_html}</div>", unsafe_allow_html=True)
+
+    repo_tree = build_repo_tree(REPO_DIR, repo_map=repo_map)
+    clicked_file = render_interactive_arch_canvas(
+        repo_tree,
+        selected_file=st.session_state.get("arch_selected_file"),
+        mode=mode,
+        height=500,
+    )
+    if clicked_file:
+        st.session_state["arch_selected_file"] = clicked_file
+
+    chosen_file = st.session_state.get("arch_selected_file")
+    if chosen_file:
+        info = get_file_summary_and_keywords(REPO_DIR, chosen_file, use_llm=True)
+        f_meta = RGB_LAYERS.get(info.layer, RGB_LAYERS["core"])
+        fill_col = f_meta["dark_fill"] if mode == "dark" else f_meta["light_fill"]
+        txt_col = f_meta["dark_text"] if mode == "dark" else f_meta["light_text"]
+
+        st.markdown('<div class="k-line"><b>File Summary &amp; Keywords</b></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="k-banner" style="border-color:{f_meta["rgb"]}; background:{fill_col}; color:{txt_col};">'
+            f'<div class="k-banner-title"><b>{ui.esc(info.path)}</b> · {ui.esc(f_meta["label"])}</div>'
+            f'<div class="k-banner-body">{ui.esc(info.summary)}</div>'
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        kw_chips = "".join(f'<span class="k-chip">{ui.esc(k)}</span>' for k in info.keywords) or '<span class="k-muted">—</span>'
+        st.markdown(f'<div class="k-line"><b>Keywords:</b> {kw_chips}</div>', unsafe_allow_html=True)
+
+        follow_ups = build_sample_file_questions(info)
+        st.markdown('<div class="k-line"><b>Follow-Up Questions</b></div>', unsafe_allow_html=True)
+        for q_idx, q_text in enumerate(follow_ups):
+            if st.button(f"💬 {q_text}", key=f"followup_q_{q_idx}_{info.path}", use_container_width=True):
+                st.session_state["guider_prefill"] = q_text
+                reply = ask_guider(
+                    REPO_DIR,
+                    q_text,
+                    repo_map=repo_map,
+                    selected_file=info.path,
+                    use_llm=True,
+                )
+                st.session_state["last_guider_reply"] = reply.to_dict()
+                st.session_state["last_guider_question"] = q_text
+
+        active_q = st.session_state.get("last_guider_question")
+        active_ans = st.session_state.get("last_guider_reply")
+        if active_ans and active_q in follow_ups:
+            st.markdown('<div class="k-line"><b>Dora Response</b></div>', unsafe_allow_html=True)
+            st.markdown(active_ans["simple_explanation"])
+            if active_ans.get("guiding_question"):
+                st.markdown(
+                    ui.banner_html("warn", "Guiding Question", active_ans["guiding_question"]),
+                    unsafe_allow_html=True,
+                )
+
+    repo_summary = build_repo_summary(repo_tree, repo_map=repo_map)
+    st.markdown('<div class="k-line"><b>Whole-Repository Summary</b></div>', unsafe_allow_html=True)
+    st.markdown(repo_summary["narrative"])
+
+# ---------- Guider Search ----------
+with tab_guider:
+    st.markdown(
+        '<div class="k-line"><b>Dora (Repo Guider)</b> '
+        '<span class="k-muted">(plain explanations, file pointers &amp; hints — no direct code solutions)</span></div>',
+        unsafe_allow_html=True,
+    )
+    guider_q = st.text_input(
+        "Ask about a folder, workflow, or keyword in this repo",
+        placeholder="e.g., What does WorkspaceKind mean, or how does backend validation connect to handlers?",
+        key="guider_query_input",
+    )
+
+    if st.button("Ask Dora", type="primary", key="run_guider_btn") and guider_q.strip():
+        with st.spinner("Thinking through the codebase structure…"):
+            reply = ask_guider(
+                REPO_DIR,
+                guider_q,
+                repo_map=repo_map,
+                selected_file=st.session_state.get("arch_selected_file"),
+                use_llm=True,
+            )
+            st.session_state["last_guider_reply"] = reply.to_dict()
+            st.session_state["last_guider_question"] = guider_q
+
+    last_reply = st.session_state.get("last_guider_reply")
+    if last_reply:
+        st.markdown('<div class="k-line"><b>Simple Explanation</b></div>', unsafe_allow_html=True)
+        st.markdown(last_reply["simple_explanation"])
+
+        ptrs = last_reply.get("where_to_look") or []
+        if ptrs:
+            ptr_items = "".join(f"<li><code>{ui.esc(p)}</code></li>" for p in ptrs)
+            st.markdown('<div class="k-line"><b>Where to Look Next</b></div>', unsafe_allow_html=True)
+            st.markdown(f'<ul class="k-list">{ptr_items}</ul>', unsafe_allow_html=True)
+
+        if last_reply.get("guiding_question"):
+            st.markdown(
+                ui.banner_html("warn", "Guiding Question", last_reply["guiding_question"]),
+                unsafe_allow_html=True,
+            )
