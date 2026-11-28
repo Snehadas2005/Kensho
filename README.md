@@ -225,5 +225,5 @@ Full details are tracked in [docs/RELEASE_HISTORY.md](https://www.google.com/sea
 ---
 
 <p align="center">
-  _Built with care for everyone stepping into the world of open source_ · _Made by_ <strong>Sneha Das</strong>
+  Built with care for everyone stepping into the world of open source · Made by <strong>Sneha Das</strong>
 </p>
