@@ -15,9 +15,9 @@ Kensho is a local-first, polyglot AI engineering assistant built to help open-so
 - [Project Structure](#project-structure)
 - [Technologies Used](#technologies-used)
 - [Quickstart & Installation](#quickstart--installation)
+- [Difference between v2 and v3](#v2-vs-v3)
 - [CLI & UI Usage Examples](#cli--ui-usage-examples)
 - [Role-Based Access & Claim Protection](#role-based-access--claim-protection)
-- [Running Tests](#running-tests)
 
 ---
 
@@ -183,7 +183,9 @@ Kensho/
 * **Git** configured (`git config user.name` and `git config user.email`)
 * A **Gemini API Key** (`GEMINI_API_KEY`) and **GitHub Personal Access Token** (`GITHUB_TOKEN`)
 
-### v2 vs. v3
+--- 
+
+## v2 vs v3
 
 Here is a `v2` vs. `v3` comparison table you can paste directly into your `README.md` or release notes:
 
