@@ -17,10 +17,10 @@ def friendly_error(exc: Exception) -> str:
             return "GitHub rate limit hit or access denied. Add or refresh `GITHUB_TOKEN` in `.env`."
         if status == 404:
             return "Repository or issue/PR not found. Check the repo name and number."
-    if isinstance(exc, RuntimeError) and "All fallback models failed" in str(exc):
+    if isinstance(exc, RuntimeError) and ("All LLM providers failed" in str(exc) or "fallback models failed" in str(exc)):
         return (
-            "Every model in the fallback chain failed (rate limit or bad key?). "
-            f"Check `GEMINI_API_KEY` in `.env`. Details: {exc}"
+            "Every provider in the chain failed. Check your keys (`git kensho config`); free tiers allow only ~5-30 requests/minute, so wait a minute and retry. "
+            f"Details: {exc}"
         )
     if isinstance(exc, FileNotFoundError):
         return f"A required file or folder is missing: {exc}"

@@ -181,7 +181,30 @@ Kensho/
 * **Python 3.11+**
 * **Docker Desktop / Docker Engine** running locally (for sandboxed bug reproduction)
 * **Git** configured (`git config user.name` and `git config user.email`)
-* A **Gemini API Key** (`GEMINI_API_KEY`) and **GitHub Personal Access Token** (`GITHUB_TOKEN`)
+* At least one LLM key. Recommended free setup (no credit card): **Gemini** (`GEMINI_API_KEY`, Google AI Studio) as primary plus **Groq** (`GROQ_API_KEY`) as the fast fallback. Optional: `OPENROUTER_API_KEY` (`openrouter/free`), `NVIDIA_API_KEY` (build.nvidia.com), `KILO_API_KEY`, `OPENCODE_ZEN_API_KEY`. Providers are tried in that order; change it with `KENSHO_PROVIDER_ORDER`.
+  * **Privacy:** Google may use free-tier Gemini inputs to improve its products. For private repositories use `KENSHO_PROVIDER_ORDER=groq,gemini` (or paid keys).
+  * Free tiers allow only ~5-30 requests/minute; Kensho cools a rate-limited model down for 65 s and trims prompts for Groq's small token budget.
+* A **GitHub Personal Access Token** (`GITHUB_TOKEN`)
+* **Windows:** use Docker Desktop with the **WSL2 backend** and keep the repo inside the WSL filesystem (e.g. `~/Kensho`); bind-mounted Windows folders make the first Docker build and Go compiles many times slower
+
+### Install (from source, once)
+
+```bash
+git clone -b version-3 https://github.com/Snehadas2005/Kensho.git
+cd Kensho
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -e .          # -e matters: the UI needs components/, assets/ and .streamlit/ that a normal install leaves out
+git kensho config         # paste your Gemini / Groq keys
+```
+
+### Check the UI locally (no target repo needed)
+
+```bash
+cd Kensho
+git kensho ui             # or: cd pr-repo-agent && python -m streamlit run app.py
+```
+
+Open http://127.0.0.1:8501. Start Docker first if you want to run a triage.
 
 ### v2 vs. v3
 

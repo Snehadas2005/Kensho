@@ -98,8 +98,8 @@ PALETTE = {
         "blue_tint": "rgba(174,206,255,0.74)",  # badge pill fill
         "btn_bg": "#3E7AD3",                    # Run button fill
         "btn_text": "#FFFFFF",                  # Run button text
-        "red": "#DC0000",                       # active tab underline + error accent
-        "red_tint": "rgba(220,0,0,0.12)",       # error banner / pill fill
+        "red": "#EF4444",                       # active tab underline / accent (red)
+        "red_tint": "rgba(239,68,68,0.18)",    # accent fill
         "green": "#00A220",                     # success banner border
         "green_text": "#016802",                # success banner text
         "green_tint": "rgba(1,176,36,0.40)",    # success banner fill
@@ -122,8 +122,8 @@ PALETTE = {
         "blue_tint": "rgba(59,130,246,0.25)",   # badge pill fill
         "btn_bg": "#5B9BF8",                    # Run button fill
         "btn_text": "#0B1220",                  # Run button text
-        "red": "#F87171",                       # active tab + error accent
-        "red_tint": "rgba(248,113,113,0.18)",   # error banner / pill fill
+        "red": "#EF4444",                       # active tab accent (red)
+        "red_tint": "rgba(239,68,68,0.18)",    # accent fill
         "green": "#10B981",                     # success banner border
         "green_text": "#34D399",                # success banner text
         "green_tint": "rgba(16,185,129,0.22)",  # success banner fill
@@ -157,6 +157,45 @@ LOCAL_FONTS = {
     "FreeSans": [("FreeSans", "100 900", "normal")],
     "Apparatus SIL": [("Apparatus SIL", "100 900", "normal")],
     "DM Sans": [("DM Sans", "100 900", "normal")],
+}
+
+GRAPH_COLORS = {
+    "folder": {
+        "border": "rgb(234, 179, 8)",         # yellow
+        "bg": "rgba(250, 204, 21, 0.16)",
+        "badge": "rgb(202, 138, 4)",
+        "icon": "rgb(234, 179, 8)",
+    },
+    "core": {  # Core / Engine (R)
+        "border": "rgb(220, 38, 38)",         # red
+        "bg": "rgba(239, 68, 68, 0.14)",
+        "badge": "rgb(220, 38, 38)",
+        "text": "rgb(153, 27, 27)",
+    },
+    "api": {  # API / UI / CLI / SDK (G)
+        "border": "rgb(22, 163, 74)",         # green
+        "bg": "rgba(34, 197, 94, 0.14)",
+        "badge": "rgb(22, 163, 74)",
+        "text": "rgb(21, 128, 61)",
+    },
+    "data": {  # Data / Schemas / Config (B)
+        "border": "rgb(37, 99, 235)",         # blue
+        "bg": "rgba(59, 130, 246, 0.14)",
+        "badge": "rgb(37, 99, 235)",
+        "text": "rgb(30, 64, 175)",
+    },
+    "tests": {  # Tests / Docs / Tooling (RGB)
+        "border": "rgb(124, 58, 237)",        # purple
+        "bg": "rgba(139, 92, 246, 0.16)",
+        "badge": "rgb(124, 58, 237)",
+        "text": "rgb(91, 33, 182)",
+    },
+    "other": {  # fallback / highlight / edges
+        "border": "rgb(234, 88, 12)",         # orange
+        "bg": "rgba(249, 115, 22, 0.14)",
+        "badge": "rgb(234, 88, 12)",
+        "text": "rgb(154, 52, 18)",
+    },
 }
 
 # Optional remote @import URLs (empty when all fonts are loaded locally)
@@ -844,6 +883,38 @@ def _compact_css(css: str) -> str:
     return " ".join(line.strip() for line in no_comments.splitlines() if line.strip())
 
 
+# Streamlit's own widgets (slider, checkbox, primary button, tab underline, links) take their colour from
+# `theme.primaryColor`, which is only read from .streamlit/config.toml in the CURRENT folder. Force blue here
+# so the UI is blue no matter where Streamlit was started.
+_FORCE_BLUE_CSS = """
+:root {
+    --primary-color: var(--blue);
+    --rgb-gradient: linear-gradient(
+        90deg,
+        var(--red),
+        var(--orange),
+        var(--yellow),
+        var(--green),
+        var(--blue),
+        var(--purple)
+    );
+}
+[data-testid="stBaseButton-primary"], button[kind="primary"] {
+    background: var(--btn-bg) !important;
+    border-color: var(--btn-bg) !important;
+    color: var(--btn-text) !important;
+}
+[data-testid="stBaseButton-primary"]:hover, button[kind="primary"]:hover { filter: brightness(1.08); }
+[data-testid="stBaseButton-secondary"]:hover { border-color: var(--purple) !important; color: var(--purple) !important; }
+[data-baseweb="slider"] [role="slider"] { background-color: var(--purple) !important; box-shadow: none !important; }
+[data-baseweb="slider"] div[style*="linear-gradient"] { background: var(--rgb-gradient) !important; filter: none !important; }
+[data-testid="stSliderThumbValue"], [data-testid="stSliderTickBarMin"], [data-testid="stSliderTickBarMax"] { color: var(--blue) !important; }
+[data-baseweb="checkbox"] > div:first-child:has(svg) { background-color: var(--green) !important; border-color: var(--green) !important; }
+[data-baseweb="tab-highlight"] { background: var(--rgb-gradient) !important; }
+a { color: var(--blue); }
+"""
+
+
 def build_css(mode: str | None = None) -> str:
     """Complete <style> block for the given mode ('light' or 'dark', defaults to current_mode())."""
     if mode is None:
@@ -854,7 +925,7 @@ def build_css(mode: str | None = None) -> str:
     bg_file = _find_file(ASSET_DIRS, f"kensho-bg-{mode}.png")
     bg_css = f'.stApp {{ background-image: url("{_data_uri(str(bg_file))}"); }}' if bg_file else ""
 
-    raw_css = imports + _font_face_css() + _root_vars(mode) + _STATIC_CSS + bg_css
+    raw_css = imports + _font_face_css() + _root_vars(mode) + _STATIC_CSS + _FORCE_BLUE_CSS + bg_css
     return f"<style>{_compact_css(raw_css)}</style>"
 
 

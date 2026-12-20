@@ -4,10 +4,10 @@ from pydantic import BaseModel, Field
 
 class TriageDecision(BaseModel):
     target_language: Literal["python", "go"] = Field(
-        description="Primary runtime to reproduce the bug: 'python' (sdk/python) or 'go' (backend/src)"
+        description="Primary runtime to reproduce the bug: 'python' or 'go'"
     )
     target_subdir: str = Field(
-        description="Subdirectory inside the repo where the test should run, e.g. 'sdk/python' or 'backend/src/apiserver'"
+        description="Subdirectory inside the repo where the test should run, a path that exists in the repo (see the on-disk layout)"
     )
     suspect_files: list[str] = Field(
         description="1 to 4 exact file paths inside the repo most likely responsible for the bug or affected by the PR"
@@ -82,6 +82,13 @@ class AgentState(TypedDict):
     blame_context: str
     model_telemetry: dict         # node -> "model · tokens · latency" (rendered by app.py)
     telemetry_detail: dict        # node -> raw numbers
+    base_sha: str                 # PR base commit (control run)
+    control: dict                 # control-run outcome (flake check, base-vs-head)
+    sandbox_warnings: list[str]   # truncation / cap warnings from the sandbox
+    total_sec: float
+    unsupported: str              # language Kensho cannot run (e.g. TypeScript); empty = supported
+    error_sig: str                # normalised first error line of the latest sandbox run
+    prev_error_sig: str           # ...of the run before it (identical = stop retrying)
 
 
 # ----------------------------------------------------------------------------------------

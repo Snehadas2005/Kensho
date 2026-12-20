@@ -28,6 +28,15 @@ GO_TEST_MIN_TIMEOUT_SEC = 300  # first compile of a large dependency tree is slo
 MAX_FILE_BYTES = 2_000_000
 GO_FAST_GCFLAGS = "all=-N -l"
 MAX_TAR_BYTES = 250_000_000
+GO_KEEP_DIRS = {"build", "dist"}   # SKIP_DIRS holds these, but real Go packages can live there (G4)
+DEP_MISS_MARKERS = ("missing go.sum", "no required module", "GOPROXY=off", "module lookup disabled",
+                    "cannot find module providing package", "updates to go.mod needed", "missing go.sum entry")
+TRANSIENT_DOCKER_ERRORS = ("no such container", "connection aborted", "connection reset", "broken pipe",
+                           "remote end closed", "is not running", "container is gone")
+
+
+def _mem() -> str:
+    return os.getenv("KENSHO_SANDBOX_MEM", "4g")
 
 
 class SandboxResult(BaseModel):
@@ -37,6 +46,7 @@ class SandboxResult(BaseModel):
     stderr: str
     duration_sec: float
     timed_out: bool = False
+    warnings: list[str] = []
 
 
 class PolyglotSandbox:
@@ -45,6 +55,8 @@ class PolyglotSandbox:
         self.timeout_sec = timeout_sec
         self.stack_spec = stack_spec
         self._client = None
+        self._tar_cache: dict = {}
+        self.warnings: list[str] = []
 
     @property
     def client(self):
@@ -85,8 +97,8 @@ class PolyglotSandbox:
             command=command,
             language=lang,
             start_time=start,
-            tar_bytes=self._build_python_tar(rel_test_path, test_code),
-            env=self._python_env(target_subdir),
+            tar_bytes=[self._cached_python_base_tar(), self._test_file_tar(rel_test_path, test_code)],
+            env=self._python_env(target_subdir, self.repo_dir),
         )
 
     def _run_python(self, test_code: str, target_subdir: str) -> SandboxResult:
@@ -105,13 +117,15 @@ class PolyglotSandbox:
             ],
             language="python",
             start_time=start,
-            tar_bytes=self._build_python_tar(rel_test_path, test_code),
-            env=self._python_env(target_subdir),
+            tar_bytes=[self._cached_python_base_tar(), self._test_file_tar(rel_test_path, test_code)],
+            env=self._python_env(target_subdir, self.repo_dir),
         )
 
     @staticmethod
-    def _python_env(target_subdir: str) -> dict[str, str]:
-        paths = ["/repo/sdk/python", "/repo"]
+    def _python_env(target_subdir: str, repo_dir: Path | None = None) -> dict[str, str]:
+        paths = ["/repo"]
+        if repo_dir is None or (Path(repo_dir) / "sdk" / "python").is_dir():   # G3: no hard-coded foreign path
+            paths.insert(0, "/repo/sdk/python")
         if target_subdir and target_subdir != ".":
             paths.insert(0, f"/repo/{Path(target_subdir).as_posix()}")
         return {"PYTHONPATH": ":".join(paths), "PYTHONDONTWRITEBYTECODE": "1"}
@@ -144,42 +158,34 @@ class PolyglotSandbox:
         container_workdir = "/repo" if module_root == "." else f"/repo/{module_root}"
 
         extra_dirs = local_replace_dirs(self.repo_dir, module_root)
-        full_tar = self._build_go_tar(module_root, extra_dirs, rel_test_path, test_code)
-        go_cmd = ["go", "test", "-v", "-count=1", "-vet=off", f"-gcflags={GO_FAST_GCFLAGS}", "-run", "TestRepro", pkg_path]
+        # The repo archive is built ONCE per sandbox and reused across retries/control runs (F2);
+        # only the tiny generated-test archive changes.
+        parts = [self._cached_go_base_tar(module_root, extra_dirs), self._test_file_tar(rel_test_path, test_code)]
+        # `-mod=mod` lets Go add a requirement the generated test imports (it is only edited inside the throw-away
+        # container). Without it Go stops with "updates to go.mod needed". Vendored repos keep their default.
+        mod_flag = [] if (self.repo_dir / module_root / "vendor").is_dir() else ["-mod=mod"]
+        go_cmd = ["go", "test", "-v", "-count=1", "-vet=off", *mod_flag, f"-gcflags={GO_FAST_GCFLAGS}", "-run", "TestRepro", pkg_path]
         run_timeout = max(self.timeout_sec, GO_TEST_MIN_TIMEOUT_SEC)
 
-        # Fast path: run offline against cached volumes (skips extra container + double tar upload)
-        res = self._exec_in_container(
-            image=image,
-            command=go_cmd,
-            language="go",
-            start_time=start,
-            tar_bytes=full_tar,
-            env=self._go_env(offline=True),
-            workdir=container_workdir,
-            volumes=self._go_volumes(),
-            mem_limit="4g",
-            timeout_sec=run_timeout,
-        )
+        def attempt() -> SandboxResult:
+            return self._exec_in_container(
+                image=image, command=go_cmd, language="go", start_time=start, tar_bytes=parts,
+                env=self._go_env(offline=True), workdir=container_workdir, volumes=self._go_volumes(),
+                mem_limit=_mem(), timeout_sec=run_timeout,
+            )
 
-        # Only download deps if offline cache missed a module
-        if res.exit_code != 0 and any(m in res.stderr for m in ("missing go.sum", "no required module", "GOPROXY=off")):
-            base_tar = self._build_go_tar(module_root, extra_dirs, None, "")
-            dep_error = self._prepare_go_deps(image, base_tar, container_workdir, pkg_path)
+        # Fast path: offline against the cached volumes.
+        res = attempt()
+
+        # If a module the GENERATED TEST imports is not cached yet, download it with the network ON.
+        # The test file is part of this phase on purpose: its imports are exactly what is missing
+        # (e.g. controller-runtime's fake client pulling json-patch). Then re-run offline.
+        if res.exit_code != 0 and any(m in (res.stderr + res.stdout) for m in DEP_MISS_MARKERS):
+            dep_error = self._prepare_go_deps(image, parts, container_workdir, pkg_path, compile_tests=True, mod_flag=mod_flag)
             if dep_error:
                 return self._env_error("go", start, dep_error)
-            res = self._exec_in_container(
-                image=image,
-                command=go_cmd,
-                language="go",
-                start_time=start,
-                tar_bytes=full_tar,
-                env=self._go_env(offline=True),
-                workdir=container_workdir,
-                volumes=self._go_volumes(),
-                mem_limit="4g",
-                timeout_sec=run_timeout,
-            )
+            res = attempt()
+        res.warnings = list(self.warnings)
         return res
 
     @staticmethod
@@ -203,7 +209,7 @@ class PolyglotSandbox:
             GO_BUILD_VOLUME: {"bind": "/gocache", "mode": "rw"},
         }
 
-    def _prepare_go_deps(self, image: str, tar_bytes: bytes, workdir: str, pkg_path: str) -> str | None:
+    def _prepare_go_deps(self, image: str, tar_bytes, workdir: str, pkg_path: str, compile_tests: bool = False, mod_flag: list[str] | None = None) -> str | None:
         """Downloads modules AND pre-compiles the target package's dependencies (network on).
 
         Everything lands in persistent volumes, so the offline, time-limited test run only
@@ -213,18 +219,22 @@ class PolyglotSandbox:
         try:
             container = self.client.containers.create(
                 image=image,
-                command=["sh", "-c", f"go mod download && (go build -gcflags='{GO_FAST_GCFLAGS}' {pkg_path} || true)"],
+                command=["sh", "-c", (
+                    f"go mod download && (go test -c -o /dev/null -vet=off {' '.join(mod_flag or [])} -gcflags='{GO_FAST_GCFLAGS}' {pkg_path} || true)"
+                    if compile_tests else
+                    f"go mod download && (go build -gcflags='{GO_FAST_GCFLAGS}' {pkg_path} || true)"
+                )],
                 working_dir=workdir,
                 environment=self._go_env(offline=False),
                 network_disabled=False,
                 volumes=self._go_volumes(),
                 nano_cpus=self._cpu_nanos(),
-                mem_limit="4g",
-                memswap_limit="4g",
+                mem_limit=_mem(),
+                memswap_limit=_mem(),
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges"],
             )
-            container.put_archive("/repo", tar_bytes)
+            self._put(container, tar_bytes)
             container.start()
             result = container.wait(timeout=GO_DEPS_TIMEOUT_SEC)
             if result.get("StatusCode", 1) != 0:
@@ -249,7 +259,8 @@ class PolyglotSandbox:
             ncpu = int(self.client.info().get("NCPU", 2))
         except Exception:  # noqa: BLE001
             ncpu = 2
-        return max(2, min(ncpu, 6)) * 1_000_000_000
+        cap = int(os.getenv("KENSHO_SANDBOX_CPUS", "6"))
+        return max(2, min(ncpu, cap)) * 1_000_000_000
 
     def warm_go_cache(self, image: str) -> str | None:
         """One-time (cached) download + compile of every Go module in the repo.
@@ -274,12 +285,41 @@ class PolyglotSandbox:
         info.mode = 0o644
         tar.addfile(info, io.BytesIO(data))
 
-    def _add_tree(self, tar: tarfile.TarFile, rel_root: str, budget: list[int], keep_vendor: bool) -> None:
+    @staticmethod
+    def _put(container, tar_bytes) -> None:
+        for part in ([tar_bytes] if isinstance(tar_bytes, (bytes, bytearray)) else tar_bytes):
+            container.put_archive("/repo", part)
+
+    def _test_file_tar(self, rel_path: str, code: str) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            self._add_bytes(tar, rel_path, code.encode("utf-8"))
+        return buf.getvalue()
+
+    def _cached_go_base_tar(self, module_root: str, extra_dirs: list[str]) -> bytes:
+        key = ("go", module_root, tuple(extra_dirs))
+        if key not in self._tar_cache:
+            self._tar_cache[key] = self._build_go_tar(module_root, extra_dirs, None, "")
+        return self._tar_cache[key]
+
+    def _cached_python_base_tar(self) -> bytes:
+        if "py" not in self._tar_cache:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                self._add_tree(tar, ".", [0], keep_vendor=False)
+            self._tar_cache["py"] = buf.getvalue()
+        return self._tar_cache["py"]
+
+    def _warn(self, msg: str) -> None:
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+
+    def _add_tree(self, tar: tarfile.TarFile, rel_root: str, budget: list[int], keep_vendor: bool, go: bool = False) -> None:
         base = self.repo_dir if rel_root in ("", ".") else self.repo_dir / rel_root
         if not base.exists():
             return
         for root, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and (keep_vendor or d != "vendor")]
+            dirs[:] = [d for d in dirs if (d not in SKIP_DIRS or (go and d in GO_KEEP_DIRS)) and (keep_vendor or d != "vendor")]
             for fname in files:
                 full = Path(root) / fname
                 try:
@@ -290,6 +330,7 @@ class PolyglotSandbox:
                 if size > MAX_FILE_BYTES and not important:
                     continue
                 if budget[0] + size > MAX_TAR_BYTES:
+                    self._warn(f"Sandbox archive hit the {MAX_TAR_BYTES // 1_000_000} MB cap: some repo files were NOT copied, so the build may be incomplete (F1).")
                     return
                 budget[0] += size
                 tar.add(full, arcname=full.relative_to(self.repo_dir).as_posix())
@@ -306,7 +347,7 @@ class PolyglotSandbox:
         budget = [0]
         with tarfile.open(fileobj=buf, mode="w") as tar:
             for rel in dict.fromkeys([module_root, *extra_dirs]):
-                self._add_tree(tar, rel, budget, keep_vendor=True)
+                self._add_tree(tar, rel, budget, keep_vendor=True, go=True)
             for root_file in ("go.work", "go.work.sum"):
                 if (self.repo_dir / root_file).is_file():
                     tar.add(self.repo_dir / root_file, arcname=root_file)
@@ -333,7 +374,17 @@ class PolyglotSandbox:
             duration_sec=round(time.perf_counter() - start, 2),
         )
 
-    def _exec_in_container(
+    def _exec_in_container(self, *args, **kwargs) -> SandboxResult:
+        """One automatic retry with a fresh Docker client if the container/daemon connection dropped mid-run."""
+        res = self._exec_once(*args, **kwargs)
+        if res.exit_code == 1 and res.stderr.startswith("Sandbox execution error") and any(t in res.stderr.lower() for t in TRANSIENT_DOCKER_ERRORS):
+            self._client = None
+            res = self._exec_once(*args, **kwargs)
+            if res.stderr.startswith("Sandbox execution error"):
+                res.stderr += "\n(Kensho already retried once: the Docker container kept resetting. Restart Docker Desktop and re-run.)"
+        return res
+
+    def _exec_once(
         self,
         image: str,
         command: list[str],
@@ -362,7 +413,7 @@ class PolyglotSandbox:
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges"],
             )
-            container.put_archive("/repo", tar_bytes)
+            self._put(container, tar_bytes)
             container.start()
 
             result = container.wait(timeout=timeout_sec or self.timeout_sec)
@@ -377,6 +428,7 @@ class PolyglotSandbox:
                 stdout=stdout[-6000:],
                 stderr=stderr[-6000:],
                 duration_sec=duration,
+                warnings=list(self.warnings),
             )
         except Exception as e:
             duration = round(time.perf_counter() - start_time, 2)

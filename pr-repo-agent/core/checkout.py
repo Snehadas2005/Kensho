@@ -53,3 +53,22 @@ def remove_pr_worktree(repo_dir: Path, work_dir: str | Path | None, pr_number: i
             _git(Path(repo_dir), "update-ref", "-d", f"refs/kensho/pr-{pr_number}")
     except Exception:  # noqa: BLE001
         pass
+
+
+def create_base_worktree(repo_dir: Path, base_sha: str) -> tuple[Path | None, str]:
+    """Throw-away worktree of the PR's BASE commit, used for the control run (test must fail here)."""
+    if not base_sha:
+        return None, "No base commit known; skipped base-vs-head control."
+    repo_dir = repo_dir.resolve()
+    remote = pr_remote(repo_dir)
+    if _git(repo_dir, "cat-file", "-e", f"{base_sha}^{{commit}}").returncode != 0:
+        fetched = _git(repo_dir, "fetch", "--quiet", "--depth=1", remote, base_sha, timeout=60)
+        if fetched.returncode != 0:
+            return None, f"Could not fetch base commit {base_sha[:7]} ({fetched.stderr.strip()[:120]})."
+    base = repo_dir / ".kensho" / "worktrees"
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / f"base-{base_sha[:8]}-{int(time.time())}"
+    added = _git(repo_dir, "worktree", "add", "--detach", str(target), base_sha)
+    if added.returncode != 0:
+        return None, f"Could not create base worktree ({added.stderr.strip()[:120]})."
+    return target, f"Control run on base {base_sha[:7]}."

@@ -26,13 +26,17 @@ def grep_codebase(repo_dir: Path, keyword: str, subdir: str = "", max_matches: i
     if not search_root.exists():
         search_root = base_repo
 
+    fast = _git_grep(base_repo, search_root, keyword, max_matches)
+    if fast is not None:
+        return fast or f"[No matches found for '{keyword}']"
+
     matches = []
     kw_lower = keyword.lower()
 
     for root, dirs, files in os.walk(search_root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for fname in files:
-            if not fname.endswith((".py", ".go")):
+            if not fname.endswith(CODE_EXTS):
                 continue
             fpath = Path(root) / fname
             try:
@@ -48,6 +52,33 @@ def grep_codebase(repo_dir: Path, keyword: str, subdir: str = "", max_matches: i
                         return "\n".join(matches)
 
     return "\n".join(matches) if matches else f"[No matches found for '{keyword}']"
+
+
+CODE_EXTS = (".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".java", ".rs")
+
+
+def _git_grep(base_repo: Path, search_root: Path, keyword: str, max_matches: int) -> str | None:
+    """`git grep` is orders of magnitude faster than a Python walk. None = not a git repo / failed."""
+    try:
+        rel = search_root.relative_to(base_repo).as_posix() or "."
+        res = subprocess.run(
+            ["git", "-C", str(base_repo), "grep", "-n", "-I", "-i", "-F", "-e", keyword, "--", rel],
+            capture_output=True, text=True, timeout=25,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if res.returncode not in (0, 1):
+        return None
+    out = []
+    for line in res.stdout.splitlines():
+        path, _, rest = line.partition(":")
+        if not path.endswith(CODE_EXTS):
+            continue
+        lineno, _, text = rest.partition(":")
+        out.append(f"{path}:{lineno}: {text.strip()[:140]}")
+        if len(out) >= max_matches:
+            break
+    return "\n".join(out)
 
 
 def get_git_blame(repo_dir: Path, rel_path: str, start_line: int = 1, end_line: int = 60) -> str:

@@ -266,8 +266,11 @@ def ask_guider(
         else "Which module owns this responsibility, and what data passes through it?"
     )
 
-    has_key = any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"))
+    from core.llm import has_llm_key
+    has_key = has_llm_key()
     if not use_llm or not has_key:
+        if use_llm and not has_key:
+            fallback_exp = "⚠ No API key is configured (run `git kensho config`), so this is a search-only answer. " + fallback_exp
         cleaned_exp, had_code = _strip_code_solutions(fallback_exp)
         return GuiderReply(
             question=q,
@@ -305,7 +308,12 @@ def ask_guider(
         parsed = call_structured_llm(system_prompt, user_prompt, _GuiderSchema)
         cleaned_exp, had_code_1 = _strip_code_solutions(parsed.simple_explanation or fallback_exp)
         cleaned_gq, had_code_2 = _strip_code_solutions(parsed.guiding_question or fallback_gq)
-        merged_pointers = list(dict.fromkeys([*(parsed.where_to_look or []), *pointers]))[:6]
+        # D4: only keep pointers that really exist; real search hits come first
+        merged_pointers: list[str] = []
+        for cand in [*pointers, *(parsed.where_to_look or [])]:
+            if cand not in merged_pointers and (Path(repo_dir) / cand).exists():
+                merged_pointers.append(cand)
+        merged_pointers = merged_pointers[:6] or list(pointers)[:6]
 
         return GuiderReply(
             question=q,
@@ -314,8 +322,12 @@ def ask_guider(
             guiding_question=cleaned_gq,
             filtered_code_blocks=bool(had_code_1 or had_code_2),
         )
-    except Exception:  # noqa: BLE001
-        cleaned_exp, had_code = _strip_code_solutions(fallback_exp)
+    except Exception as exc:  # noqa: BLE001
+        # D2: say plainly that the model was NOT consulted, instead of passing boilerplate off as an answer
+        cleaned_exp, had_code = _strip_code_solutions(
+            f"⚠ The AI model could not be reached ({type(exc).__name__}); this is a search-only answer built from file matches. "
+            + fallback_exp
+        )
         return GuiderReply(
             question=q,
             simple_explanation=cleaned_exp,

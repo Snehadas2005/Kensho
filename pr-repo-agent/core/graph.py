@@ -16,10 +16,11 @@ from core.schemas import AgentState, TriageDecision, ReproTestDraft, JudgeVerdic
 from core.tools import get_git_blame, grep_codebase, read_file_snippet
 from core.sandbox import PolyglotSandbox
 from core.ast_symbols import build_symbol_map, format_hits, load_symbol_map, save_symbol_map
-from core.checkout import create_pr_worktree, remove_pr_worktree
+from core.checkout import create_base_worktree, create_pr_worktree, remove_pr_worktree
 from memory.updater import update_profile_from_run
 from memory.vector_store import RepoVectorMemory
 from core import guards
+from core.failure import explain_failure
 from core.go_module import (
     detect_go_package,
     find_candidate_files,
@@ -219,6 +220,7 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
             "You are a Senior Maintainer triaging a GitHub issue or PR. "
             "Use the Repo Architecture Map and any retrieved historical bug context to determine whether this is primarily a Python or Go issue, "
             "pinpoint the exact subdirectory and suspect files, and form a bug-reproduction hypothesis."
+            + guards.UNTRUSTED_NOTE
         )
         user_prompt = (
             f"REPO ARCHITECTURE MAP:\n{state['repo_map_json']}\n\n"
@@ -226,9 +228,9 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
             f"{ast_section}"
             f"{rag_context}"
             f"TYPE: {state['item_type'].upper()} #{state['item_number']}\n"
-            f"TITLE: {state['title']}\n\n"
-            f"DESCRIPTION:\n{state['body']}\n\n"
-            f"DIFF SUMMARY:\n{state['diff_summary']}"
+            f"TITLE: {guards.fence_untrusted('title', state['title'], 300)}\n\n"
+            f"DESCRIPTION:\n{guards.fence_untrusted('issue_body', state['body'])}\n\n"
+            f"DIFF SUMMARY:\n{guards.fence_untrusted('diff', state['diff_summary'], 14000)}"
         )
 
         decision = call_structured_llm(system_prompt, user_prompt, TriageDecision)
@@ -268,6 +270,7 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
             "target_language": target_language,
             "target_subdir": target_subdir,
             "suspect_files": chosen_files,
+            "unsupported": guards.unsupported_language(chosen_files, state["title"], state["body"]),
             "search_keywords": decision.search_keywords,
             "hypothesis": decision.hypothesis,
             "retry_count": 0,
@@ -282,8 +285,17 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
         blame_context = state.get("blame_context", "")
         if not code_context:
             snippets = []
+            hit_line: dict[str, int] = {}
+            for hit in state.get("ast_hits") or []:   # "path:LINE name ..." from the symbol index
+                try:
+                    hp, hl = hit.split(":")[0], int(hit.split(":")[1].split()[0])
+                    hit_line.setdefault(hp, hl)
+                except (ValueError, IndexError):
+                    continue
             for fpath in state["suspect_files"][:4]:
-                snippets.append(read_file_snippet(wd, fpath, start_line=1, max_lines=400))
+                # C1: start ~60 lines above the known symbol instead of always at line 1
+                start = max(1, hit_line.get(fpath, 1) - 60) if fpath in hit_line else 1
+                snippets.append(read_file_snippet(wd, fpath, start_line=start, max_lines=400))
             for kw in state["search_keywords"][:3]:
                 snippets.append(f"=== GREP: {kw} ===\n" + grep_codebase(wd, kw, subdir=state["target_subdir"]))
             code_context = "\n\n".join(snippets)[:24000]
@@ -306,6 +318,12 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
         retry_count = state.get("retry_count", 0)
         feedback_section = ""
         if retry_count > 0:
+            # C2: a retry re-explores. Grep for identifiers named in the compiler/test output so a wrong first context can be corrected.
+            extra = []
+            for ident in _identifiers(state.get("stderr", ""), state.get("stdout", ""), limit=4):
+                extra.append(f"=== GREP (retry): {ident} ===\n" + grep_codebase(wd, ident, subdir=state["target_subdir"]))
+            if extra:
+                code_context = (code_context + "\n\n" + "\n\n".join(extra))[:30000]
             feedback_section = (
                 f"\n\nPREVIOUS ATTEMPT FAILED DUE TO TEST/ENV ERROR (Attempt {retry_count}):\n"
                 f"Previous Code:\n{state['test_code']}\n\n"
@@ -344,9 +362,10 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
             "You are an Autonomous Bug-Reproduction Engineer. Inspect the real source code context "
             f"and write a minimal, deterministic {state['target_language']} test that triggers the reported bug.\n"
             f"{lang_instructions}"
+            + guards.UNTRUSTED_NOTE
         )
         user_prompt = (
-            f"ISSUE/PR: #{state['item_number']} - {state['title']}\n"
+            f"ISSUE/PR: #{state['item_number']} - {guards.fence_untrusted('title', state['title'], 300)}\n"
             f"HYPOTHESIS: {state['hypothesis']}\n\n"
             f"CODEBASE CONTEXT:\n{code_context}"
             f"{feedback_section}"
@@ -375,18 +394,38 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
             "stderr": res.stderr,
             "duration_sec": res.duration_sec,
             "retry_count": state.get("retry_count", 0) + 1,
+            "sandbox_warnings": list(res.warnings or []),
+            "prev_error_sig": state.get("error_sig", ""),
+            "error_sig": guards.error_signature(res.stdout, res.stderr),
         }
 
     @telemetered("judge")
     def judge_node(state: AgentState) -> dict:
         repo_root = Path(state.get("repo_root", repo_dir))
 
+        if state["exit_code"] == 0 and not guards.has_assertion(state.get("test_code", ""), state.get("target_language", "python")):
+            # A2: a test with no assertion passes for ANY code. That is a bad test, not "not reproduced".
+            empty = JudgeVerdict(
+                status="TEST_ERROR",
+                root_cause_summary="The generated test contains no assertion, so passing proves nothing.",
+                suggested_fix_direction="Regenerate the test with an explicit assertion on the expected behaviour.",
+                github_markdown_report="No reproduction was verified: the generated test asserted nothing.",
+            )
+            return {"verdict": empty.model_dump()}
+
+        why = explain_failure(state)
+        if state["exit_code"] != 0 and why and why["kind"] in ("test_compile", "go_mod_update", "test_panic"):
+            det = JudgeVerdict(
+                status="TEST_ERROR",
+                root_cause_summary=f"{why['title']}. {why['why']}",
+                suggested_fix_direction=why["fix"],
+                github_markdown_report="No reproduction was verified: the generated test did not run to the code under test.",
+            )
+            return {"verdict": det.model_dump()}
+
         forced = deterministic_verdict(state["exit_code"], state["stderr"]) or guards.deterministic_verdict(state)
         if forced is not None:
-            verdict_dict = forced.model_dump()
-            state["verdict"] = verdict_dict
-            _safe_save_run(repo_root, state)
-            return {"verdict": verdict_dict}
+            return {"verdict": forced.model_dump()}
 
         system_prompt = (
             "You are a Principal Engineer verifying a bug reproduction run inside an isolated Docker sandbox. "
@@ -394,29 +433,120 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
             "- Mark 'TEST_ERROR' ONLY if the generated test itself had a syntax error, ImportError, or build failure before reaching target logic.\n"
             "- Mark 'VERIFIED' if the test executed the target module and failed with an AssertionError, panic, or exception matching the bug.\n"
             "- Mark 'NOT_REPRODUCED' if the test passed (exit code 0)."
+            + guards.UNTRUSTED_NOTE
         )
         user_prompt = (
-            f"ISSUE/PR #{state['item_number']}: {state['title']}\n"
-            f"REPORTED DESCRIPTION:\n{state['body'][:4000]}\n\n"
+            f"ISSUE/PR #{state['item_number']}: {guards.fence_untrusted('title', state['title'], 300)}\n"
+            f"REPORTED DESCRIPTION:\n{guards.fence_untrusted('issue_body', state['body'], 4000)}\n\n"
             f"GENERATED TEST CODE:\n{state['test_code']}\n\n"
             f"SANDBOX EXIT CODE: {state['exit_code']} (Duration: {state['duration_sec']}s)\n"
             f"STDOUT:\n{state['stdout']}\n\n"
             f"STDERR:\n{state['stderr']}"
         )
         verdict = call_structured_llm(system_prompt, user_prompt, JudgeVerdict)
-        verdict_dict = verdict.model_dump()
-        state["verdict"] = verdict_dict
-        
-        _safe_save_run(repo_root, state)
-        return {"verdict": verdict_dict}
+        return {"verdict": verdict.model_dump()}
+
+    def control_node(state: AgentState) -> dict:
+        """Control run (A1/A3): never trust the verdict of a single execution.
+
+        * VERIFIED  -> run the same test again; a test that does not fail twice is flaky, not a reproduction.
+        * PR items  -> also run it on the BASE commit. fails on base + passes on head = fix confirmed;
+                       passes on both = the test checks nothing.
+        Only runs whose control agrees are written to long-term memory (A4).
+        """
+        repo_root = Path(state.get("repo_root", repo_dir))
+        verdict = dict(state.get("verdict") or {})
+        status = verdict.get("status")
+        notes: list[str] = []
+        ctrl: dict = {"ran": False, "ok": True, "notes": notes}
+
+        if status in ("VERIFIED", "NOT_REPRODUCED") and not is_infra_failure(state["exit_code"], state["stderr"]):
+            wd = _wd(state)
+            run = lambda root: PolyglotSandbox(repo_dir=root, timeout_sec=180, stack_spec=stack_spec).run_repro(  # noqa: E731
+                language=state["target_language"], test_code=state["test_code"],
+                target_subdir=state["target_subdir"], suspect_files=state.get("suspect_files"))
+
+            if status == "VERIFIED":
+                again = (sandbox if wd == repo_dir else PolyglotSandbox(repo_dir=wd, timeout_sec=180, stack_spec=stack_spec)).run_repro(
+                    language=state["target_language"], test_code=state["test_code"],
+                    target_subdir=state["target_subdir"], suspect_files=state.get("suspect_files"))
+                ctrl["ran"] = True
+                if again.exit_code == 0 or is_infra_failure(again.exit_code, again.stderr):
+                    ctrl["ok"] = False
+                    notes.append("Control: re-running the same test did NOT fail again, so it is flaky or environment-dependent.")
+                    verdict.update(
+                        status="TEST_ERROR",
+                        root_cause_summary="The test failed once but passed on re-run (flaky), so it is not a reliable reproduction. " + verdict.get("root_cause_summary", ""),
+                    )
+                else:
+                    notes.append("Control: the test failed again on a second run (deterministic).")
+
+            if state.get("item_type") == "pr" and state.get("base_sha"):
+                base_dir, base_note = create_base_worktree(repo_dir, state["base_sha"])
+                if base_dir is None:
+                    notes.append(f"Control (base): skipped. {base_note}")
+                else:
+                    try:
+                        base_res = run(base_dir)
+                    finally:
+                        remove_pr_worktree(repo_dir, str(base_dir))
+                    ctrl.update(ran=True, base_exit=base_res.exit_code)
+                    base_failed = base_res.exit_code != 0 and not is_infra_failure(base_res.exit_code, base_res.stderr)
+                    head_failed = state["exit_code"] != 0
+                    if base_failed and not head_failed:
+                        notes.append("Control (base vs head): the test FAILS on the base commit and PASSES on the PR head, so the PR fixes the bug.")
+                        verdict.update(status="VERIFIED", root_cause_summary="Reproduced on the base commit and fixed by this PR. " + verdict.get("root_cause_summary", ""))
+                    elif base_failed and head_failed:
+                        notes.append("Control (base vs head): the test fails on BOTH base and head: the bug is not fixed by this PR, or the test fails for an unrelated reason.")
+                    elif not base_failed and not head_failed:
+                        ctrl["ok"] = False
+                        notes.append("Control (base vs head): the test passes on BOTH base and head, so it does not detect the bug.")
+                    else:
+                        ctrl["ok"] = False
+                        notes.append("Control (base vs head): the test passes on base but fails on head: possible regression introduced by the PR (or a bad test).")
+
+        if state.get("error_sig") and state.get("error_sig") == state.get("prev_error_sig") and verdict.get("status") == "TEST_ERROR":
+            notes.append("Stopped early: the same error came back twice in a row, so more retries would not help.")
+        if notes:
+            verdict["control_summary"] = " ".join(notes)
+        # A5: the comment is model-written text. Label it so nobody posts it blindly.
+        report = verdict.get("github_markdown_report", "")
+        if report and "Draft generated by Kensho" not in report:
+            ctl = f"\n\n**Control run:** {verdict['control_summary']}" if verdict.get("control_summary") else ""
+            verdict["github_markdown_report"] = (
+                "> ⚠️ Draft generated by Kensho (AI). Review every claim and re-run the test yourself before posting.\n\n"
+                + report + ctl
+            )
+        merged = dict(state); merged["verdict"] = verdict
+        if ctrl["ok"] and verdict.get("status") in ("VERIFIED", "NOT_REPRODUCED"):
+            _safe_save_run(repo_root, merged)      # A4: only control-confirmed runs become "ground truth" in memory
+        return {"verdict": verdict, "control": ctrl}
 
     def route_after_judge(state: AgentState) -> str:
         status = state["verdict"].get("status", "NOT_REPRODUCED")
         if is_infra_failure(state["exit_code"], state["stderr"]):
-            return "done"
-        if status == "TEST_ERROR" and state["retry_count"] <= state["max_retries"]:
-            return "retry_coder"
-        return "done"
+            return "control"
+        same_error = bool(state.get("error_sig")) and state.get("error_sig") == state.get("prev_error_sig")
+        if status == "TEST_ERROR" and state["retry_count"] <= state["max_retries"] and not same_error:
+            return "retry_coder"   # (an identical error twice in a row means the model is not learning: stop, do not burn minutes)
+        return "control"
+
+    def unsupported_node(state: AgentState) -> dict:
+        """Frontend bug (TypeScript/JS...): say so immediately instead of running a doomed Go/Python test for minutes."""
+        lang = state.get("unsupported", "this language")
+        files = ", ".join(state.get("suspect_files") or []) or "(named in the issue text)"
+        verdict = JudgeVerdict(
+            status="NOT_REPRODUCED",
+            root_cause_summary=f"No test was run: the suspect code is {lang} ({files}) and Kensho can only execute Python and Go tests.",
+            suggested_fix_direction=state.get("hypothesis") or "Inspect the suspect files; reproduce with the project's own frontend tests.",
+            github_markdown_report="Kensho did not attempt a reproduction: this issue is in frontend code, which it cannot execute.",
+        ).model_dump()
+        verdict["control_summary"] = f"Skipped sandbox: unsupported language ({lang})."
+        return {"verdict": verdict, "exit_code": 0, "stdout": "", "stderr": "", "duration_sec": 0.0,
+                "retry_count": 0, "test_code": "", "sandbox_warnings": [], "control": {"ran": False, "ok": False, "notes": []}}
+
+    def route_after_triage(state: AgentState) -> str:
+        return "unsupported" if state.get("unsupported") else "explorer_coder"
 
     def memory_updater_node(state: AgentState) -> dict:
         """Post-run: update profile.json from this run, then remove the PR worktree."""
@@ -436,11 +566,14 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
     workflow.add_node("explorer_coder", explorer_coder_node)
     workflow.add_node("sandbox", sandbox_node)
     workflow.add_node("judge", judge_node)
+    workflow.add_node("control", control_node)
     workflow.add_node("memory_updater", memory_updater_node)
 
     workflow.set_entry_point("prepare_checkout")
     workflow.add_edge("prepare_checkout", "triage")
-    workflow.add_edge("triage", "explorer_coder")
+    workflow.add_node("unsupported", unsupported_node)
+    workflow.add_conditional_edges("triage", route_after_triage, {"explorer_coder": "explorer_coder", "unsupported": "unsupported"})
+    workflow.add_edge("unsupported", "memory_updater")
     workflow.add_edge("explorer_coder", "sandbox")
     workflow.add_edge("sandbox", "judge")
     workflow.add_conditional_edges(
@@ -448,9 +581,10 @@ def build_triage_graph(repo_dir: Path, stack_spec=None):
         route_after_judge,
         {
             "retry_coder": "explorer_coder",
-            "done": "memory_updater",
+            "control": "control",
         },
     )
+    workflow.add_edge("control", "memory_updater")
     workflow.add_edge("memory_updater", END)
 
     return _compile_with_checkpointer(workflow, repo_dir)

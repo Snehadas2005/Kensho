@@ -47,7 +47,7 @@ class RepoVectorMemory:
             }],
         )
 
-    def query_similar(self, title: str, body: str, top_k: int = 3, exclude_id: str = "") -> list[SimilarPRMatch]:
+    def query_similar(self, title: str, body: str, top_k: int = 3, exclude_id: str = "", max_distance: float | None = None) -> list[SimilarPRMatch]:
         """Retrieves top-k past triaged bugs in this repository (optionally excluding the current item)."""
         total = self.collection.count()
         if total == 0:
@@ -63,8 +63,12 @@ class RepoVectorMemory:
         dists = results.get("distances", [[]])[0]
 
         matches: list[SimilarPRMatch] = []
+        import os
+        cutoff = max_distance if max_distance is not None else float(os.getenv("KENSHO_SIMILARITY_MAX_DISTANCE", "1.1"))
         for idx, meta, dist in zip(ids, metas, dists):
             if exclude_id and idx == exclude_id:
+                continue
+            if float(dist) > cutoff:   # unrelated past runs are noise, not context (A4)
                 continue
             matches.append(SimilarPRMatch(
                 item_id=idx,

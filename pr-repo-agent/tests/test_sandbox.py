@@ -112,9 +112,8 @@ def test_python_tar_ships_code_and_test_but_not_git_or_node_modules(tmp_path):
     c = FakeContainer()
     client = FakeClient([c])
     _sandbox(_py_repo(tmp_path), client).run_repro("python", "def test_repro_x():\n    pass\n", "pkg")
-    path, data = c.archives[0]
-    names = tarfile.open(fileobj=io.BytesIO(data)).getnames()
-    assert path == "/repo"
+    assert all(path == "/repo" for path, _ in c.archives)
+    names = [n for _, data in c.archives for n in tarfile.open(fileobj=io.BytesIO(data)).getnames()]
     assert "pkg/mod.py" in names
     assert any(n.startswith("pkg/test_repro_") for n in names)
     assert not any(n.startswith((".git", "node_modules")) for n in names)
@@ -133,16 +132,54 @@ def test_go_without_module_is_a_setup_error_with_no_container(tmp_path):
     assert client.created == []                          # never reached Docker
 
 
-def test_go_runs_deps_phase_online_then_test_phase_offline(tmp_path):
+def test_go_offline_first_then_online_deps_with_the_generated_test_then_offline(tmp_path):
     mod = tmp_path / "svc"
     (mod / "internal" / "h").mkdir(parents=True)
     (mod / "go.mod").write_text("module example.com/svc\n\ngo 1.24\n")
     (mod / "internal" / "h" / "h.go").write_text("package h\n\nfunc F() int { return 1 }\n")
+    miss = FakeContainer(status=1, stderr=b"module lookup disabled by GOPROXY=off")
     deps, test = FakeContainer(status=0), FakeContainer(status=1, stderr=b"--- FAIL: TestRepro")
-    client = FakeClient([deps, test])
+    client = FakeClient([miss, deps, test])
     res = _sandbox(tmp_path, client).run_repro("go", "package main\n\nfunc TestRepro() {}\n", "svc/internal/h", ["svc/internal/h/h.go"])
-    assert client.created[0]["network_disabled"] is False   # phase 1: download/compile deps
-    assert client.created[1]["network_disabled"] is True    # phase 2: run the generated test offline
-    assert client.created[1]["working_dir"] == "/repo/svc"
-    assert client.created[1]["command"][-1] == "./internal/h"
+    assert client.created[0]["network_disabled"] is True     # fast offline attempt
+    assert client.created[1]["network_disabled"] is False    # online dependency phase
+    assert "go test -c" in client.created[1]["command"][-1]  # compiles the generated test's imports, not just the package
+    assert any(b"TestRepro" in d for _, d in deps.archives)  # ...so the generated test file is shipped to that phase
+    assert client.created[2]["network_disabled"] is True     # final offline run
+    assert client.created[2]["working_dir"] == "/repo/svc"
+    assert client.created[2]["command"][-1] == "./internal/h"
     assert res.exit_code == 1
+
+
+def test_repo_archive_is_built_once_and_reused_across_attempts(tmp_path):
+    mod = tmp_path / "svc"
+    mod.mkdir()
+    (mod / "go.mod").write_text("module example.com/svc\n\ngo 1.24\n")
+    (mod / "a.go").write_text("package svc\n")
+    client = FakeClient([FakeContainer(status=1), FakeContainer(status=1)])
+    sb = _sandbox(tmp_path, client)
+    sb.run_repro("go", "package svc\n", "svc", ["svc/a.go"])
+    sb.run_repro("go", "package svc\n", "svc", ["svc/a.go"])
+    assert len(sb._tar_cache) == 1
+
+
+def test_transient_docker_reset_is_retried_once(tmp_path, monkeypatch):
+    good, state = FakeContainer(status=0), {"n": 0}
+
+    class Client:
+        class containers:
+            @staticmethod
+            def create(**kw):
+                state["n"] += 1
+                if state["n"] == 1:
+                    raise RuntimeError("Connection aborted: no such container")
+                return good
+
+        @staticmethod
+        def info():
+            return {"NCPU": 2}
+
+    monkeypatch.setattr("core.sandbox.docker.from_env", lambda **kw: Client)   # the retry builds a fresh client
+    sb = _sandbox(_py_repo(tmp_path), Client)
+    res = sb.run_repro("python", "def test_repro_x():\n    pass\n", "pkg")
+    assert state["n"] == 2 and res.exit_code == 0

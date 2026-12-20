@@ -182,7 +182,7 @@ def test_full_graph_run_populates_new_state_and_persists_checkpoints(tmp_path, f
             nodes.append(node)
             final.update(delta or {})
 
-    assert nodes == ["prepare_checkout", "triage", "explorer_coder", "sandbox", "judge", "memory_updater"]
+    assert nodes == ["prepare_checkout", "triage", "explorer_coder", "sandbox", "judge", "control", "memory_updater"]
     assert final["verdict"]["status"] == "VERIFIED"
     # AST symbols found deterministically from the issue text
     assert any("Copier.copy_fields" in h for h in final["ast_hits"])

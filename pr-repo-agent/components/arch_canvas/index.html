@@ -2,263 +2,289 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Kensho architecture canvas</title>
+<title>Kensho architecture canvas (pipeline-graph style)</title>
 <style>
   :root {
-    --page: #FFFFFF;
-    --bg: #FAFBFD;
-    --dot: #D5DAE3;
-    --bar: #F3F5F9;
-    --bd: #DDE1E8;
-    --tx: #1F2937;
-    --mut: #6B7280;
-    --accent: #F97316;
-    --btn: #FFFFFF;
+    --bg: #F8F9FA; --dot: #C9CDD2; --card: #FFFFFF; --card-bd: #E3E5E8; --tx: #202124; --mut: #5F6368;
+    --edge: #B0B4BA; --edge-hi: #2563EB; --accent: #2563EB; --panel: #FFFFFF; --panel-bd: #DADCE0;
+    --shadow: 0 1px 3px rgba(60,64,67,.28), 0 1px 2px rgba(60,64,67,.18);
+    --icon-doc: #2563EB; --folder: #F59E0B; --folder-leaf: #9AA0A6;
   }
   body.dark {
-    --page: #14161B;
-    --bg: #14161B;
-    --dot: #272B34;
-    --bar: #1B1E25;
-    --bd: #2E333D;
-    --tx: #E5E7EB;
-    --mut: #9CA3AF;
-    --btn: #232731;
+    --bg: #14161B; --dot: #2C3038; --card: #23272F; --card-bd: #353A44; --tx: #E8EAED; --mut: #9AA0A6;
+    --edge: #5C626C; --panel: #23272F; --panel-bd: #3A3F4A; --shadow: 0 1px 3px rgba(0,0,0,.6);
+    --icon-doc: #93C5FD; --folder: #FBBF24; --folder-leaf: #6B7280;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: transparent; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--tx); }
-
-  #shell {
-    width: 100%;
-    border: 1px solid var(--bd);
-    border-radius: 12px;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    background: var(--bg);
-  }
-  #bar {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 7px 12px; background: var(--bar); border-bottom: 1px solid var(--bd);
-    font-size: 12px; user-select: none; color: var(--mut);
-  }
-  #ctrl { display: flex; align-items: center; gap: 6px; }
-  #ctrl button {
-    border: 1px solid var(--bd); background: var(--btn); color: var(--tx);
-    border-radius: 7px; min-width: 28px; height: 26px; padding: 0 9px;
-    font-size: 13px; cursor: pointer; line-height: 1;
-  }
-  #ctrl button:hover { border-color: var(--accent); color: var(--accent); }
-  #zl { min-width: 44px; text-align: center; color: var(--tx); font-variant-numeric: tabular-nums; }
-
-  #vp {
-    position: relative; flex: 1; overflow: hidden; cursor: grab; touch-action: none;
-    background-color: var(--bg);
-    background-image: radial-gradient(var(--dot) 1px, transparent 1px);
-    background-size: 20px 20px;
-  }
+  html, body { margin: 0; padding: 0; background: transparent; color: var(--tx);
+    font-family: "Google Sans", Roboto, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #shell { position: relative; width: 100%; border: 1px solid var(--panel-bd); border-radius: 10px; overflow: hidden; background: var(--bg); }
+  #vp { position: absolute; inset: 0; overflow: hidden; cursor: grab; touch-action: none;
+    background-image: radial-gradient(var(--dot) 1px, transparent 1px); background-size: 20px 20px; }
   #vp.grab { cursor: grabbing; }
   #stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
-  #stage svg { display: block; max-width: none !important; }
+  #edges { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+  #edges path { fill: none; stroke: var(--edge); stroke-width: 1.2; }
+  #edges path.hi { stroke: var(--edge-hi); stroke-width: 2; }
 
-  #msg {
-    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-    color: var(--mut); font-size: 13px; pointer-events: none; text-align: center; padding: 20px;
-  }
+  .node { position: absolute; width: 210px; height: 40px; display: flex; align-items: stretch;
+    background: var(--card); border: 1.5px solid var(--card-bd); border-radius: 6px; box-shadow: var(--shadow);
+    font-size: 12px; cursor: pointer; user-select: none; transition: box-shadow .12s; }
+  .node:hover { box-shadow: 0 2px 8px rgba(60,64,67,.38); }
+  .node.sel { outline: 2px solid var(--accent); box-shadow: 0 0 10px rgba(37,99,235,.55); }
+  .node.drag { cursor: grabbing; z-index: 5; }
+  .node .ico { width: 36px; display: flex; align-items: center; justify-content: center; flex: none; }
+  .node .lbl { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; text-align: center; padding: 0 10px 0 0; }
+  .node .lbl b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .node .lbl small { color: var(--mut); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .node.root { background: #1E3A8A; color: #fff; border-color: #172554; }
+  .node.root .lbl small { color: #CBD5E1; }
+  .node.more { background: transparent; border-style: dashed; box-shadow: none; color: var(--mut); }
 
-  /* clickable file nodes */
-  #stage g.k-file { cursor: pointer; transition: filter .12s ease; }
-  #stage g.k-file:hover { filter: brightness(1.05) drop-shadow(0 3px 8px rgba(0,0,0,.28)); }
-  #stage g.k-file.k-sel, #stage g.k-file.k-sel:hover {
-    filter: drop-shadow(0 0 2px var(--accent)) drop-shadow(0 0 6px var(--accent)) drop-shadow(0 0 14px var(--accent));
-  }
-    #stage .edgePaths path, #stage .flowchart-link { stroke-linecap: round; }
+  #ctrl { position: absolute; left: 12px; bottom: 12px; display: flex; flex-direction: column; background: var(--panel);
+    border: 1px solid var(--panel-bd); border-radius: 4px; box-shadow: var(--shadow); z-index: 10; }
+  #ctrl button { width: 32px; height: 32px; border: 0; border-bottom: 1px solid var(--panel-bd); background: transparent; color: var(--tx);
+    font-size: 16px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+  #ctrl button:last-child { border-bottom: 0; }
+  #ctrl button:hover { background: rgba(37,99,235,.12); color: var(--accent); }
+  #ctrl button.on { color: var(--accent); }
+  #zl { font-size: 10px; text-align: center; color: var(--mut); padding: 3px 0; border-bottom: 1px solid var(--panel-bd); }
+
+  #mini { position: absolute; right: 12px; bottom: 12px; width: 176px; height: 112px; background: var(--panel);
+    border: 1px solid var(--panel-bd); border-radius: 4px; box-shadow: var(--shadow); z-index: 10; cursor: pointer; }
+  #hint { position: absolute; right: 14px; top: 8px; font-size: 11px; color: var(--mut); pointer-events: none; z-index: 10; }
+  #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--mut); font-size: 13px; pointer-events: none; }
 </style>
 </head>
 <body>
 <div id="shell">
-  <div id="bar">
-    <span id="hint">Drag to pan · Ctrl/⌘ + scroll to zoom · Click a file</span>
-    <div id="ctrl">
-      <button type="button" id="zo" title="Zoom out">−</button>
-      <span id="zl">100%</span>
-      <button type="button" id="zi" title="Zoom in">+</button>
-      <button type="button" id="fit" title="Fit diagram to view">Fit</button>
-      <button type="button" id="one" title="Actual size">100%</button>
-    </div>
-  </div>
   <div id="vp">
-    <div id="stage"></div>
-    <div id="msg">Rendering…</div>
+    <div id="stage"><svg id="edges"><defs>
+      <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#B0B4BA" stroke="none"/></marker>
+      <marker id="arrhi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2563EB" stroke="none"/></marker>
+    </defs><g id="eg"></g></svg><div id="nodes"></div></div>
   </div>
+  <div id="hint">Drag nodes or canvas · Ctrl/⌘ + scroll to zoom · Click a folder to fold · Click a file to inspect</div>
+  <div id="ctrl">
+    <button id="bcol" title="Collapse all folders">&#8963;</button>
+    <button id="bexp" title="Expand all folders">&#8964;</button>
+    <button id="bzi" title="Zoom in">+</button>
+    <span id="zl">100%</span>
+    <button id="bzo" title="Zoom out">&minus;</button>
+    <button id="bfit" title="Fit to view">&#x26F6;</button>
+    <button id="block" title="Lock / unlock node dragging">&#128275;</button>
+  </div>
+  <canvas id="mini" width="352" height="224"></canvas>
+  <div id="msg">Rendering…</div>
 </div>
 
-<script type="module">
-  // ---- Streamlit component protocol (no build step needed) ----
-  const send = (type, data = {}) =>
-    window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
-
+<script>
+  const send = (type, data = {}) => window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
   const $ = (id) => document.getElementById(id);
-  const shell = $("shell"), vp = $("vp"), stage = $("stage"), msg = $("msg"), zl = $("zl");
+  const shell = $("shell"), vp = $("vp"), stage = $("stage"), nodesEl = $("nodes"), eg = $("eg"), msg = $("msg"), zl = $("zl"), mini = $("mini");
 
-  let mermaid = null;
-  try {
-    mermaid = (await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs")).default;
-  } catch (err) {
-    msg.textContent = "Could not load Mermaid from the CDN. Check your network connection.";
+  const NW = 210, NH = 40, GX = 24, GY = 48, MIN = 0.1, MAX = 3;
+  let scale = 1, tx = 0, ty = 0, locked = false;
+  let G = { nodes: [] }, byId = {}, kids = {}, collapsed = new Set(), pos = {}, offs = {}, selected = "", lastKey = "", domEls = {};
+
+  /* ---------- helpers & icons ---------- */
+  const hexRgba = (hex, a) => {
+    const h = (hex || "#94A3B8").replace("#", "");
+    const n = parseInt(h.length === 3 ? h.replace(/./g, "$&$&") : h, 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+  };
+  const docIco = (c) => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="1.8"><rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M7.5 9h2M12 9h4.5M7.5 12.5h2M12 12.5h4.5M7.5 16h2M12 16h4.5"/></svg>`;
+  const folderIco = (c) => `<svg width="20" height="20" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.2h8.5A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z" fill="${c}"/></svg>`;
+
+  /* ---------- layout ---------- */
+  const isLeaf = (id) => (kids[id] || []).length === 0;
+  const activeKids = (id) => (collapsed.has(id) ? [] : kids[id] || []);
+  const maxRowW = () => Math.max(1000, vp.clientWidth * 1.4);
+  const lcache = new Map();
+  function units(id) {
+    const ks = activeKids(id), leaves = ks.filter(isLeaf), subs = ks.filter((k) => !isLeaf(k)), out = [];
+    if (leaves.length) {
+      const c = Math.min(8, Math.max(1, Math.ceil(Math.sqrt(leaves.length * 1.8))));
+      const r = Math.ceil(leaves.length / c);
+      out.push({ leaves, cols: c, w: c * NW + (c - 1) * GX, h: r * NH + (r - 1) * 22 });
+    }
+    subs.forEach((sid) => { const L = layoutOf(sid); out.push({ sub: sid, w: L.w, h: L.h }); });
+    return out;
+  }
+  function layoutOf(id) {
+    if (lcache.has(id)) return lcache.get(id);
+    const rows = []; let cur = null;
+    units(id).forEach((un) => {
+      if (!cur || cur.w + GX + un.w > maxRowW()) { cur = { units: [], w: 0, h: 0 }; rows.push(cur); }
+      cur.w += (cur.units.length ? GX : 0) + un.w; cur.units.push(un); cur.h = Math.max(cur.h, un.h);
+    });
+    const w = rows.length ? Math.max(NW, ...rows.map((r) => r.w)) : NW;
+    const h = NH + (rows.length ? GY + rows.reduce((a, r) => a + r.h, 0) + (rows.length - 1) * GY : 0);
+    const L = { rows, w, h }; lcache.set(id, L); return L;
+  }
+  function place(id, left, top) {
+    const L = layoutOf(id);
+    pos[id] = { x: left + (L.w - NW) / 2, y: top };
+    let y = top + NH + GY;
+    L.rows.forEach((row) => {
+      let cx = left + (L.w - row.w) / 2;
+      row.units.forEach((un) => {
+        if (un.leaves) un.leaves.forEach((l, i) => { pos[l] = { x: cx + (i % un.cols) * (NW + GX), y: y + Math.floor(i / un.cols) * (NH + 22) }; });
+        else place(un.sub, cx, y);
+        cx += un.w + GX;
+      });
+      y += row.h + GY;
+    });
+  }
+  function visibleIds() {
+    const out = [], rec = (id) => { out.push(id); activeKids(id).forEach(rec); };
+    if (G.nodes.length) rec(G.nodes[0].id);
+    return out;
+  }
+  const P = (id) => ({ x: pos[id].x + (offs[id] ? offs[id].x : 0), y: pos[id].y + (offs[id] ? offs[id].y : 0) });
+
+  /* ---------- rendering ---------- */
+  function ancestors(id) { const s = new Set(); let n = byId[id]; while (n && n.parent) { s.add(n.parent + ">" + n.id); n = byId[n.parent]; } return s; }
+
+  function drawEdges() {
+    const hi = selected ? ancestors(selected) : new Set();
+    let h = "";
+    visibleIds().forEach((id) => {
+      const n = byId[id]; if (!n.parent || !pos[n.parent] || !pos[id]) return;
+      const a = P(n.parent), b = P(id), x1 = a.x + NW / 2, y1 = a.y + NH, x2 = b.x + NW / 2, y2 = b.y;
+      const dy = Math.max(30, Math.abs(y2 - y1) / 2);
+      const on = hi.has(n.parent + ">" + id);
+      h += `<path class="${on ? "hi" : ""}" marker-end="url(#${on ? "arrhi" : "arr"})" d="M${x1} ${y1} C${x1} ${y1 + dy},${x2} ${y2 - dy},${x2} ${y2 - 1}"/>`;
+    });
+    eg.innerHTML = h;
   }
 
-  // ---- pan / zoom state ----
-  const MIN = 0.15, MAX = 4;
-  let scale = 1, tx = 0, ty = 0, W = 0, H = 0;
-  let lastKey = "", token = 0, nodeMap = {}, selected = "";
-
-  function apply() {
-    stage.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
-    zl.textContent = Math.round(scale * 100) + "%";
+  function buildDom() {
+    lcache.clear(); pos = {}; domEls = {}; nodesEl.innerHTML = "";
+    if (!G.nodes.length) return;
+    const dark = document.body.classList.contains("dark");
+    place(G.nodes[0].id, 0, 0);
+    visibleIds().forEach((id) => {
+      const n = byId[id], d = document.createElement("div");
+      d.className = "node " + n.kind + (id === selId() ? " sel" : "");
+      d.dataset.id = id;
+      const hasKids = (kids[id] || []).length > 0;
+      const ico = n.kind === "file" ? docIco(n.color || "var(--icon-doc)") : n.kind === "more" ? "" : folderIco(hasKids ? "var(--folder)" : "var(--folder-leaf)");
+      const sub = n.kind === "file" ? (n.sub || "") : n.kind === "more" ? "" : (collapsed.has(id) ? "folded · click to open" : (n.sub || ""));
+      if (n.kind === "file" && n.color) {
+        d.style.background = hexRgba(n.color, dark ? 0.24 : 0.16);
+        d.style.borderColor = hexRgba(n.color, dark ? 0.70 : 0.50);
+      } else if (n.kind === "folder") {
+        d.style.background = hexRgba("#F59E0B", dark ? 0.18 : 0.12);
+        d.style.borderColor = hexRgba("#F59E0B", dark ? 0.65 : 0.45);
+      }
+      d.innerHTML = `<span class="ico">${ico}</span><span class="lbl"><b title="${esc(n.path || n.label)}">${esc(n.label)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>`;
+      nodesEl.appendChild(d); domEls[id] = d;
+    });
+    positionNodes(); drawEdges(); drawMini();
   }
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const selId = () => { const n = G.nodes.find((x) => x.path === selected && x.kind === "file"); return n ? n.id : ""; };
+  function positionNodes() { Object.keys(domEls).forEach((id) => { const p = P(id); domEls[id].style.transform = `translate(${p.x}px, ${p.y}px)`; domEls[id].style.left = 0; domEls[id].style.top = 0; }); }
+  function applySelection() { Object.entries(domEls).forEach(([id, el]) => el.classList.toggle("sel", id === selId())); drawEdges(); }
+
+  function bounds() {
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    visibleIds().forEach((id) => { const p = P(id); x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x + NW); y1 = Math.max(y1, p.y + NH); });
+    return { x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
+  }
+
+  /* ---------- pan / zoom ---------- */
+  function apply() { stage.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`; zl.textContent = Math.round(scale * 100) + "%"; drawMini(); }
   function fit() {
-    if (!W || !H) return;
+    const b = bounds(); if (!(b.w > 0)) return;
     const vw = vp.clientWidth, vh = vp.clientHeight;
-    scale = Math.min(vw / W, vh / H) * 0.94;
-    scale = Math.max(MIN, Math.min(1.15, scale));
-    tx = (vw - W * scale) / 2;
-    ty = (vh - H * scale) / 2;
+    const want = Math.min(vw / (b.w + 80), vh / (b.h + 80));
+    scale = Math.max(0.3, Math.min(1, want));
+    const rp = pos[G.nodes[0].id] ? P(G.nodes[0].id) : { x: (b.x0 + b.x1) / 2 - NW / 2 };
+    tx = want >= 0.3 ? (vw - b.w * scale) / 2 - b.x0 * scale : vw / 2 - (rp.x + NW / 2) * scale;
+    ty = Math.max(30, (vh - b.h * scale) / 2) - b.y0 * scale;
     apply();
   }
-  function zoomAt(factor, cx, cy) {
-    const next = Math.max(MIN, Math.min(MAX, scale * factor));
-    const k = next / scale;
-    tx = cx - (cx - tx) * k;
-    ty = cy - (cy - ty) * k;
-    scale = next;
-    apply();
-  }
-  const center = () => [vp.clientWidth / 2, vp.clientHeight / 2];
+  function zoomAt(f, cx, cy) { const n = Math.max(MIN, Math.min(MAX, scale * f)), k = n / scale; tx = cx - (cx - tx) * k; ty = cy - (cy - ty) * k; scale = n; apply(); }
+  const centre = () => [vp.clientWidth / 2, vp.clientHeight / 2];
+  $("bzi").onclick = () => zoomAt(1.2, ...centre()); $("bzo").onclick = () => zoomAt(1 / 1.2, ...centre()); $("bfit").onclick = fit;
+  $("block").onclick = () => { locked = !locked; $("block").classList.toggle("on", locked); $("block").innerHTML = locked ? "&#128274;" : "&#128275;"; };
+  $("bcol").onclick = () => { G.nodes.forEach((n) => { if (n.kind === "folder" && (kids[n.id] || []).length) collapsed.add(n.id); }); buildDom(); fit(); };
+  $("bexp").onclick = () => { collapsed.clear(); buildDom(); fit(); };
+  vp.addEventListener("wheel", (e) => { if (!(e.ctrlKey || e.metaKey)) return; e.preventDefault(); const r = vp.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX - r.left, e.clientY - r.top); }, { passive: false });
 
-  $("zi").onclick = () => zoomAt(1.2, ...center());
-  $("zo").onclick = () => zoomAt(1 / 1.2, ...center());
-  $("fit").onclick = fit;
-  $("one").onclick = () => { zoomAt(1 / scale, ...center()); };
-
-  vp.addEventListener("wheel", (e) => {
-    if (!(e.ctrlKey || e.metaKey)) return;       // plain scroll still scrolls the page
-    e.preventDefault();
-    const r = vp.getBoundingClientRect();
-    zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX - r.left, e.clientY - r.top);
-  }, { passive: false });
-
-  // drag to pan; a press that barely moves counts as a click
-  let drag = null, moved = 0;
+  let drag = null;
   vp.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
-    drag = { x: e.clientX, y: e.clientY, tx, ty };
-    moved = 0;
-    vp.classList.add("grab");
+    const el = e.target.closest && e.target.closest(".node");
+    drag = { id: el ? el.dataset.id : null, x: e.clientX, y: e.clientY, tx, ty, o: el ? { ...(offs[el.dataset.id] || { x: 0, y: 0 }) } : null, moved: 0 };
+    if (!el) vp.classList.add("grab");
   });
   window.addEventListener("pointermove", (e) => {
     if (!drag) return;
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    moved = Math.max(moved, Math.hypot(dx, dy));
-    tx = drag.tx + dx;
-    ty = drag.ty + dy;
-    apply();
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+    if (drag.id && !locked && drag.moved > 4) {
+      offs[drag.id] = { x: drag.o.x + dx / scale, y: drag.o.y + dy / scale };
+      domEls[drag.id].classList.add("drag"); positionNodes(); drawEdges(); drawMini();
+    } else if (!drag.id) { tx = drag.tx + dx; ty = drag.ty + dy; apply(); }
   });
-  window.addEventListener("pointerup", (e) => {
-    const wasDrag = drag && moved >= 5;
-    drag = null;
-    vp.classList.remove("grab");
-    if (wasDrag) return;
-    const g = e.target && e.target.closest ? e.target.closest("g.k-file") : null;
-    if (g && g.dataset.path) choose(g.dataset.path);
+  window.addEventListener("pointerup", () => {
+    if (!drag) return;
+    const d = drag; drag = null; vp.classList.remove("grab");
+    if (d.id && domEls[d.id]) domEls[d.id].classList.remove("drag");
+    if (d.moved >= 5 || !d.id) return;
+    const n = byId[d.id];
+    if (n.kind === "file") { selected = n.path; applySelection(); send("streamlit:setComponentValue", { value: { path: n.path, ts: Date.now() }, dataType: "json" }); }
+    else if (n.kind === "folder" && (kids[d.id] || []).length) { collapsed.has(d.id) ? collapsed.delete(d.id) : collapsed.add(d.id); buildDom(); }
   });
 
-  function applySelection(path) {
-    selected = path || "";
-    stage.querySelectorAll("g.k-file").forEach((g) => {
-      g.classList.toggle("k-sel", !!selected && g.dataset.path === selected);
+  /* ---------- minimap ---------- */
+  function drawMini() {
+    const c = mini.getContext("2d"), W = mini.width, H = mini.height, dark = document.body.classList.contains("dark");
+    c.clearRect(0, 0, W, H);
+    const ids = visibleIds(); if (ids.length < 2) { mini.style.display = "none"; return; } mini.style.display = "block";
+    const b = bounds(), pad = 14, s = Math.min((W - pad * 2) / b.w, (H - pad * 2) / b.h), ox = (W - b.w * s) / 2 - b.x0 * s, oy = (H - b.h * s) / 2 - b.y0 * s;
+    mini._m = { s, ox, oy };
+    ids.forEach((id) => {
+      const p = P(id), n = byId[id];
+      c.fillStyle = n.kind === "file" ? (n.color || "#94A3B8") : n.kind === "root" ? "#1E3A8A" : "#F59E0B";
+      c.globalAlpha = .75;
+      c.fillRect(p.x * s + ox, p.y * s + oy, Math.max(3, NW * s), Math.max(2, NH * s));
     });
+    c.globalAlpha = 1;
+    const vx = (-tx / scale) * s + ox, vy = (-ty / scale) * s + oy, vw = (vp.clientWidth / scale) * s, vh = (vp.clientHeight / scale) * s;
+    c.fillStyle = dark ? "rgba(255,255,255,.08)" : "rgba(26,115,232,.10)"; c.fillRect(vx, vy, vw, vh);
+    c.strokeStyle = "#1A73E8"; c.lineWidth = 2; c.strokeRect(vx, vy, vw, vh);
   }
-  function choose(path) {
-    applySelection(path);
-    send("streamlit:setComponentValue", { value: { path, ts: Date.now() }, dataType: "json" });
+  function miniMove(e) {
+    if (!mini._m) return; const r = mini.getBoundingClientRect(), m = mini._m;
+    const mx = ((e.clientX - r.left) / r.width * mini.width - m.ox) / m.s, my = ((e.clientY - r.top) / r.height * mini.height - m.oy) / m.s;
+    tx = vp.clientWidth / 2 - mx * scale; ty = vp.clientHeight / 2 - my * scale; apply();
   }
+  let mdown = false; mini.addEventListener("pointerdown", (e) => { mdown = true; miniMove(e); e.stopPropagation(); });
+  window.addEventListener("pointermove", (e) => { if (mdown) miniMove(e); }); window.addEventListener("pointerup", () => { mdown = false; });
 
-  function mermaidConfig(a) {
-    const dark = a.mode === "dark";
-    return {
-      startOnLoad: false,
-      securityLevel: "loose",
-      theme: "base",
-      look: a.sketch ? "handDrawn" : "classic",
-      handDrawnSeed: 7,
-      fontFamily: 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
-      themeVariables: {
-        fontSize: "14px",
-        lineColor: a.edge,
-        textColor: dark ? "#E5E7EB" : "#1F2937",
-        primaryTextColor: dark ? "#E5E7EB" : "#1F2937",
-        background: "transparent",
-      },
-      flowchart: { curve: "basis", htmlLabels: true, useMaxWidth: false, nodeSpacing: 26, rankSpacing: 58, padding: 12 },
-    };
-  }
-
-  async function draw(a) {
-    const mine = ++token;
-    msg.style.display = "flex";
-    msg.textContent = "Rendering…";
-    try {
-      mermaid.initialize(mermaidConfig(a));
-      const { svg } = await mermaid.render("kensho-arch-" + mine, a.code);
-      if (mine !== token) return;
-      stage.innerHTML = svg;
-      const el = stage.querySelector("svg");
-      const vb = el.viewBox && el.viewBox.baseVal;
-      W = (vb && vb.width) || el.getBoundingClientRect().width;
-      H = (vb && vb.height) || el.getBoundingClientRect().height;
-      el.setAttribute("width", W);
-      el.setAttribute("height", H);
-
-      nodeMap = a.nodes || {};
-      // Mermaid ids look like "<renderId>-flowchart-F12-34" (classic and sketch looks alike)
-      stage.querySelectorAll("g[id]").forEach((g) => {
-        const m = /flowchart-(.+?)-\d+$/.exec(g.id || "");
-        const path = m ? nodeMap[m[1]] : null;
-        if (!path) return;
-        g.dataset.path = path;
-        g.classList.add("k-file");
-        const t = document.createElementNS("http://www.w3.org/2000/svg", "title");
-        t.textContent = path;
-        g.appendChild(t);
-      });
-      applySelection(a.selected);
-      msg.style.display = "none";
-      fit();
-    } catch (err) {
-      msg.style.display = "flex";
-      msg.textContent = "Could not render the diagram: " + (err && err.message ? err.message : err);
-    }
-  }
-
-  window.addEventListener("message", async (ev) => {
+  /* ---------- Streamlit protocol ---------- */
+  window.addEventListener("message", (ev) => {
     if (!ev.data || ev.data.type !== "streamlit:render") return;
     const a = ev.data.args || {};
+    const darkChanged = document.body.classList.contains("dark") !== (a.mode === "dark");
     document.body.classList.toggle("dark", a.mode === "dark");
-    const h = a.height || 560;
-    shell.style.height = h - 4 + "px";
-    send("streamlit:setFrameHeight", { height: h });
-    if (!mermaid) return;
-    const key = [a.mode, a.sketch, a.edge, a.code].join("|");
-    if (key !== lastKey) {
-      lastKey = key;
-      await draw(a);
-    } else {
-      applySelection(a.selected);
-    }
+    const h = a.height || 560; shell.style.height = h - 4 + "px"; send("streamlit:setFrameHeight", { height: h });
+    selected = a.selected || "";
+    const key = JSON.stringify(a.graph || {});
+    if (key !== lastKey || darkChanged) {
+      lastKey = key; G = a.graph || { nodes: [] }; byId = {}; kids = {}; offs = {}; collapsed = new Set();
+      G.nodes.forEach((n) => { byId[n.id] = n; kids[n.id] = []; });
+      G.nodes.forEach((n) => { if (n.parent && kids[n.parent]) kids[n.parent].push(n.id); });
+      msg.style.display = G.nodes.length ? "none" : "flex"; msg.textContent = "Nothing to show";
+      const depthOf = (id) => { let d = 0, n = byId[id]; while (n && n.parent) { d++; n = byId[n.parent]; } return d; };
+      G.nodes.forEach((n) => { if (n.kind === "folder" && (kids[n.id] || []).length && depthOf(n.id) >= 2 && G.nodes.length > 220) collapsed.add(n.id); });
+      buildDom(); fit();
+    } else applySelection();
   });
-
-  window.addEventListener("resize", () => { if (W) fit(); });
+  window.addEventListener("resize", () => { if (G.nodes.length) fit(); });
   send("streamlit:componentReady", { apiVersion: 1 });
 </script>
 </body>

@@ -51,10 +51,10 @@ RGB_LAYERS: dict[str, dict[str, str]] = {
         "key": "core",
         "label": "Core / Engine (R)",
         "channel": "R",
-        "rgb": "rgb(220, 68, 82)",
-        "bg_rgba": "rgba(220, 68, 82, 0.14)",
-        "light_fill": "#FFF1F2",
-        "light_text": "#881337",
+        "rgb": "rgb(220, 38, 38)",              # red
+        "bg_rgba": "rgba(220, 38, 38, 0.14)",
+        "light_fill": "#FEF2F2",
+        "light_text": "#991B1B",
         "dark_fill": "#3B151A",
         "dark_text": "#FFE4E6",
     },
@@ -62,10 +62,10 @@ RGB_LAYERS: dict[str, dict[str, str]] = {
         "key": "interface",
         "label": "API / UI / CLI / SDK (G)",
         "channel": "G",
-        "rgb": "rgb(34, 160, 107)",
-        "bg_rgba": "rgba(34, 160, 107, 0.14)",
-        "light_fill": "#ECFDF5",
-        "light_text": "#065F46",
+        "rgb": "rgb(22, 163, 74)",              # green
+        "bg_rgba": "rgba(22, 163, 74, 0.14)",
+        "light_fill": "#F0FDF4",
+        "light_text": "#166534",
         "dark_fill": "#113324",
         "dark_text": "#DCFCE7",
     },
@@ -73,8 +73,8 @@ RGB_LAYERS: dict[str, dict[str, str]] = {
         "key": "data",
         "label": "Data / Schemas / Config (B)",
         "channel": "B",
-        "rgb": "rgb(56, 128, 232)",
-        "bg_rgba": "rgba(56, 128, 232, 0.14)",
+        "rgb": "rgb(37, 99, 235)",              # blue
+        "bg_rgba": "rgba(37, 99, 235, 0.14)",
         "light_fill": "#EFF6FF",
         "light_text": "#1E40AF",
         "dark_fill": "#122645",
@@ -84,10 +84,10 @@ RGB_LAYERS: dict[str, dict[str, str]] = {
         "key": "support",
         "label": "Tests / Docs / Tooling (RGB)",
         "channel": "RGB",
-        "rgb": "rgb(156, 92, 219)",
-        "bg_rgba": "rgba(156, 92, 219, 0.14)",
-        "light_fill": "#F5F3FF",
-        "light_text": "#5B21B6",
+        "rgb": "rgb(147, 51, 234)",             # purple
+        "bg_rgba": "rgba(147, 51, 234, 0.14)",
+        "light_fill": "#FAF5FF",
+        "light_text": "#6B21A8",
         "dark_fill": "#27163B",
         "dark_text": "#F3E8FF",
     },
@@ -321,7 +321,8 @@ def _extract_local_keywords_and_summary(file_path: Path, rel_path: str) -> tuple
 
 def _llm_enrich_file(rel_path: str, snippet: str, fallback_summary: str, fallback_keywords: list[str]) -> tuple[str, list[str]]:
     """Optional LLM summary + keyword refinement when an API key is configured."""
-    has_key = any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"))
+    from core.llm import has_llm_key
+    has_key = has_llm_key()
     if not has_key or not snippet.strip():
         return fallback_summary, fallback_keywords
 

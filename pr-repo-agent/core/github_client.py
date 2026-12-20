@@ -28,6 +28,7 @@ class GitHubWorkItem(BaseModel):
     diff_summary: str = ""
     review_comments: str = ""
     commit_history: str = ""
+    base_sha: str = ""
 
 
 def _is_noisy_file(filepath: str) -> bool:
@@ -98,6 +99,7 @@ def fetch_github_item(repo_name: str, number: int, item_type: str = "issue") -> 
             diff_summary=enriched[:14000],
             review_comments=review_text,
             commit_history=commit_text,
+            base_sha=getattr(getattr(pr, "base", None), "sha", "") or "",
         )
 
     else:

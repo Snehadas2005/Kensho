@@ -1,0 +1,5 @@
+[theme]
+# Light is the default; users can still switch from the 3-dots menu -> Settings.
+base = "light"
+# Colours the slider track / focus rings (the rest is handled in ui_theme.py)
+primaryColor = "#4186EC"

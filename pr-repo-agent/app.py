@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 import subprocess
 import urllib.request
 from pathlib import Path
@@ -10,7 +11,9 @@ import streamlit.components.v1 as components
 
 import ui_theme as ui
 from core import __version__
+from core.docker_check import docker_status
 from core.errors import friendly_error
+from core.failure import explain_failure
 from core.github_client import fetch_github_item
 from core.graph import build_triage_graph
 from core.schemas import ContributorProfile
@@ -43,11 +46,13 @@ st.set_page_config(
 )
 
 ROOT = Path(__file__).resolve().parent
+TARGET_CWD = Path(os.environ.get("KENSHO_TARGET_DIR") or Path.cwd())   # repo the user is working in (set by `kensho ui`)
 WORKSPACE_DIR = ROOT / "workspace"
 FALLBACK_REPO = "Snehadas2005/Kensho"
 PENDING_RUN_PATH = WORKSPACE_DIR / "pending_run.json"
 
 NODE_LABELS = {
+    "control": "Control run (confirming the result)",
     "triage": "Triage & localization",
     "explorer_coder": "Writing reproduction test",
     "sandbox": "Running in Docker sandbox",
@@ -320,6 +325,12 @@ def render_mermaid_diagram(mermaid_code: str, *, mode: str = "light", height: in
         components.html(html_doc, height=height, scrolling=False)
 
 
+@st.cache_data(show_spinner=False, ttl=600, max_entries=8)
+def _cached_repo_tree(repo_dir: str, map_json: str):
+    """The tree walk touches the whole repo; do it once per (repo, map), not on every click (F3)."""
+    return build_repo_tree(Path(repo_dir), repo_map=json.loads(map_json) if map_json else None)
+
+
 # ---------- Architecture canvas (Mermaid tree, click-to-inspect) ----------
 _ARCH_COMPONENT_DIR = Path(__file__).resolve().parent / "components" / "arch_canvas"
 _ARCH_CANVAS = (
@@ -327,7 +338,6 @@ _ARCH_CANVAS = (
     if (_ARCH_COMPONENT_DIR / "index.html").is_file()
     else None
 )
-
 # Folders get warmer and deeper as they nest: amber -> orange -> burnt orange -> rust.
 _FOLDER_BASES = ["#F59E0B", "#F97316", "#EA580C", "#C2410C"]
 # Used only when a layer's own colour in RGB_LAYERS can't be parsed.
@@ -477,6 +487,68 @@ def _build_arch_flow(
     return "\n".join(lines), node_map, stats
 
 
+def _build_arch_graph(
+    repo_tree: dict,
+    focus_node: dict | None,
+    *,
+    files_per_folder: int = 8,
+    max_nodes: int = 800,
+    max_depth: int = 3,
+) -> tuple[dict, dict]:
+    """Repo tree -> ({"nodes": [...]}, stats) for the pipeline-style canvas.
+    Each node: id, parent, kind (root|folder|file|more), label, path, sub, color, tint, badge."""
+    bases = _layer_bases()
+    nodes: list[dict] = []
+    stats = {"folders": 0, "files": 0, "hidden": 0}
+
+    def add(**kw) -> str:
+        nid = f"n{len(nodes)}"
+        nodes.append({"id": nid, **kw})
+        return nid
+
+    def walk(node: dict, parent: str, depth: int, max_depth: int) -> None:
+        files = list(node.get("files") or [])
+        for f in files[:files_per_folder]:
+            if len(nodes) >= max_nodes:
+                stats["hidden"] += 1
+                continue
+            path = f.get("path") or f.get("name")
+            if not path:
+                continue
+            key = f.get("layer", "core")
+            meta = RGB_LAYERS.get(key, RGB_LAYERS["core"])
+            base = bases.get(key, "#94A3B8")
+            add(parent=parent, kind="file", label=f.get("name") or path, path=path, sub=meta["label"].split(" (")[0],
+                color=base, tint=_mix(base, "#FFFFFF", 0.86), badge=meta.get("channel", "")[:3])
+            stats["files"] += 1
+        rest = len(files) - files_per_folder
+        if rest > 0:
+            stats["hidden"] += rest
+            if len(nodes) < max_nodes:
+                add(parent=parent, kind="more", label=f"+ {rest} more files", path="")
+        subs = list(node.get("subfolders") or [])
+        if subs and depth >= max_depth:
+            stats["hidden"] += len(subs)
+            add(parent=parent, kind="more", label=f"+ {len(subs)} folders", path="")
+            return
+        for sub in subs:
+            if len(nodes) >= max_nodes:
+                stats["hidden"] += 1
+                continue
+            total = sub.get("file_total", len(sub.get("files") or []))
+            did = add(parent=parent, kind="folder", label=sub.get("name") or sub.get("path"), path=sub.get("path", ""),
+                      sub=f"{total} files")
+            stats["folders"] += 1
+            walk(sub, did, depth + 1, max_depth)
+
+    source = focus_node or repo_tree
+    root_label = (focus_node.get("path") if focus_node else None) or "Repository Root"
+    root = add(parent=None, kind="root", label=root_label, path="", sub="repository")
+    walk(source, root, 0, max_depth)
+    return {"nodes": nodes}, stats
+
+
+
 def _flatten_files(node: dict) -> list[str]:
     out = [f.get("path") for f in node.get("files") or [] if f.get("path")]
     for sub in node.get("subfolders") or []:
@@ -484,20 +556,18 @@ def _flatten_files(node: dict) -> list[str]:
     return out
 
 
-def arch_canvas_view(code: str, node_map: dict, *, mode: str, sketch: bool, selected: str | None, height: int):
-    """Interactive canvas (returns the clicked file) or a static fallback if the component is missing."""
+def arch_canvas_view(graph: dict, *, mode: str, selected: str | None, height: int, fallback_code: str = ""):
+    """Interactive pipeline-style canvas (returns the clicked file) or a static fallback if the component is missing."""
     if _ARCH_CANVAS is None:
-        st.warning("`components/arch_canvas/index.html` not found. Showing a static diagram; pick files from the list below.")
-        render_mermaid_diagram(code, mode=mode, height=height)
+        st.warning(f"`{_ARCH_COMPONENT_DIR / 'index.html'}` not found, so this is the old static diagram. You are running an incomplete copy of Kensho: reinstall with `pip install -e .` from the cloned repo (see README).")
+        if fallback_code:
+            render_mermaid_diagram(fallback_code, mode=mode, height=height)
         return None
     return _ARCH_CANVAS(
-        code=code,
-        nodes=node_map,
+        graph=graph,
         mode=mode,
-        sketch=bool(sketch),
         selected=selected or "",
         height=height,
-        edge=_arch_colors(mode)["edge"],
         key="arch_canvas",
         default=None,
     )
@@ -573,14 +643,14 @@ if PENDING_RUN_PATH.exists():
         PENDING_RUN_PATH.unlink(missing_ok=True)
 
 if "repo_name" not in st.session_state:
-    cwd_ctx = detect_repo_context(str(Path.cwd()))
+    cwd_ctx = detect_repo_context(str(TARGET_CWD))
     detected_upstream = cwd_ctx.get("upstream") or ""
     if detected_upstream and detected_upstream.lower() != FALLBACK_REPO.lower():
         st.session_state["repo_name"] = detected_upstream
-        st.session_state["repo_dir"] = str(Path.cwd())
-        st.session_state["map_path"] = str(Path.cwd() / ".kensho" / "repo_map.json")
-        st.session_state["stack_path"] = str(Path.cwd() / ".kensho" / "stack_spec.json")
-        st.session_state["last_run_path"] = str(Path.cwd() / ".kensho" / "last_run.json")
+        st.session_state["repo_dir"] = str(TARGET_CWD)
+        st.session_state["map_path"] = str(TARGET_CWD / ".kensho" / "repo_map.json")
+        st.session_state["stack_path"] = str(TARGET_CWD / ".kensho" / "stack_spec.json")
+        st.session_state["last_run_path"] = str(TARGET_CWD / ".kensho" / "last_run.json")
         st.session_state["upstream_error"] = False
     else:
         st.session_state["repo_name"] = FALLBACK_REPO
@@ -659,6 +729,10 @@ with st.sidebar:
         "kensho-sandbox-" + re.sub(r"[^a-z0-9]+", "-", repo_name.lower()).strip("-") + ":latest"
     )
     rows.append(row("Sandbox image", image))
+    docker_ok, docker_msg = docker_status()
+    rows.append(row("Docker", "running" if docker_ok else "NOT running"))
+    if not docker_ok:
+        rows.append(f'<div class="k-meta-warn">⚠ {ui.esc(docker_msg)}</div>')
     if not token:
         rows.append('<div class="k-meta-warn">⚠ GITHUB_TOKEN is not set (rate limits apply)</div>')
     st.markdown(f'<div class="k-meta">{"".join(rows)}</div>', unsafe_allow_html=True)
@@ -669,6 +743,11 @@ st.markdown(ui.build_css(mode), unsafe_allow_html=True)
 # ---------- Agent ----------
 def run_agent() -> dict | None:
     """Runs the graph, streaming node progress into the UI. Returns final state or None on failure."""
+    ok, why = docker_status()
+    if not ok:   # ask for Docker BEFORE spending any LLM calls
+        st.error(why)
+        return None
+    run_started = time.perf_counter()
     actor = get_active_actor(REPO_DIR, github_token=os.environ.get("GITHUB_TOKEN", ""))
     perm = check_run_permission(REPO_DIR, actor, item_type, int(item_number))
     if not perm.allowed:
@@ -689,6 +768,7 @@ def run_agent() -> dict | None:
                 "title": work_item.title,
                 "body": work_item.body,
                 "diff_summary": work_item.diff_summary,
+                "base_sha": getattr(work_item, "base_sha", ""),
                 "repo_map_json": MAP_PATH.read_text(encoding="utf-8"),
                 "retry_count": 0,
                 "max_retries": max_retries,
@@ -701,12 +781,15 @@ def run_agent() -> dict | None:
                     extra = ""
                     if node == "sandbox":
                         extra = f" (exit code {final.get('exit_code')}, attempt {final.get('retry_count')})"
+                    if node == "control" and (final.get("control") or {}).get("ran"):
+                        extra = " (re-ran the test to confirm)"
                     st.write(f"✓ {label}{extra}")
             status.update(label="Agent loop finished", state="complete", expanded=False)
     except Exception as exc:  # noqa: BLE001
         st.error(friendly_error(exc))
         return None
 
+    final["total_sec"] = round(time.perf_counter() - run_started, 1)
     LAST_RUN_PATH.parent.mkdir(parents=True, exist_ok=True)
     LAST_RUN_PATH.write_text(json.dumps(final, indent=2, default=str), encoding="utf-8")
     return final
@@ -716,10 +799,14 @@ def run_agent() -> dict | None:
 st.markdown(ui.masthead_html(__version__), unsafe_allow_html=True)
 
 if st.session_state.get("upstream_error") or repo_name.strip().lower() == FALLBACK_REPO.lower():
-    st.error(
-        f"Could not detect an upstream forked repository. Falling back to `{FALLBACK_REPO}`. "
-        "Run `git kensho issue <number>` from inside your initialized repository (`git kensho init`), "
-        f"or contact the owner at https://github.com/{FALLBACK_REPO}."
+    st.markdown(
+        ui.banner_html(
+            "ok",
+            "No upstream repository detected",
+            f"Using `{FALLBACK_REPO}`. Run `git kensho issue <number>` from inside your initialized repository "
+            f"(`git kensho init`), or contact the owner at https://github.com/{FALLBACK_REPO}.",
+        ),
+        unsafe_allow_html=True,
     )
 
 # ---------- Load / run ----------
@@ -778,9 +865,10 @@ st.markdown(
     ui.metrics_html(
         [
             ("Status", label),
-            ("Runtime", str(state.get("target_language") or "—").upper()),
+            ("Runtime", (f"{state['unsupported']} (not runnable)" if state.get("unsupported") else str(state.get("target_language") or "—").upper())),
             ("Attempts", str(state.get("retry_count", "—"))),
             ("Sandbox time", duration),
+            ("Total time", f"{float(state.get('total_sec')):.0f}s" if state.get("total_sec") else "—"),
         ]
     ),
     unsafe_allow_html=True,
@@ -864,6 +952,25 @@ with tab_sandbox:
         f' &nbsp; <b>Sandbox time</b>: {ui.esc(duration)} &nbsp; <b>Attempts</b>: {ui.esc(state.get("retry_count", "—"))}</div>',
         unsafe_allow_html=True,
     )
+    why = explain_failure(state)
+    if why:
+        used = max(int(state.get("retry_count") or 1) - 1, 0)
+        cap = state.get("max_retries", "?")
+        if not why["retryable"]:
+            retries_note = f"Retries used: {used} of {cap}. Rewriting the test cannot fix this, so Kensho did not spend retries on it."
+        elif str(used) == str(cap):
+            retries_note = f"Retries used: {used} of {cap} (all of them). Raise the slider (max 3) to give it more attempts."
+        else:
+            retries_note = f"Retries used: {used} of {cap}."
+        st.markdown(
+            ui.banner_html("err", (f"Not attempted: {why['title']}" if why["kind"] == "unsupported" else f"Why it failed: {why['title']}"), f"{why['why']}  What to do: {why['fix']}  {retries_note}"),
+            unsafe_allow_html=True,
+        )
+    for warn in state.get("sandbox_warnings") or []:
+        st.markdown(ui.banner_html("warn", "Sandbox warning", warn), unsafe_allow_html=True)
+    ctrl_text = (state.get("verdict") or {}).get("control_summary")
+    if ctrl_text:
+        st.markdown(ui.banner_html("warn" if state.get("unsupported") or (state.get("control") or {}).get("ok") is False else "ok", "Control run", ctrl_text), unsafe_allow_html=True)
     with st.expander("STDOUT", expanded=True):
         st.code(state.get("stdout", "") or "(empty)", language="text")
     with st.expander("STDERR", expanded=bool(state.get("stderr"))):
@@ -936,7 +1043,7 @@ with tab_profile:
 with tab_arch:
     # Legend: folders (graded orange) + one chip per RGB layer
     legend_html = (
-        '<span class="k-chip" style="border-color:#F59E0B; background:rgba(245,158,11,.16);">📁 Folder</span>'
+        '<span class="k-chip" style="border-color:#3B82F6; background:rgba(59,130,246,.16);">📁 Folder</span>'
         + "".join(
             f'<span class="k-chip" style="border-color:{meta["rgb"]}; background:{meta["bg_rgba"]};">'
             f'📄 {ui.esc(meta["label"])}</span>'
@@ -946,27 +1053,28 @@ with tab_arch:
     st.markdown('<div class="k-line"><b>Legend</b></div>', unsafe_allow_html=True)
     st.markdown(f"<div>{legend_html}</div>", unsafe_allow_html=True)
 
-    repo_tree = build_repo_tree(REPO_DIR, repo_map=repo_map)
+    repo_tree = _cached_repo_tree(str(REPO_DIR), json.dumps(repo_map, sort_keys=True, default=str) if repo_map else "")
     top_folders = repo_tree.get("subfolders") or []
 
-    c_focus, c_sketch, c_files = st.columns([2, 1, 1.4])
+    c_focus, c_files, c_depth = st.columns([2, 1.4, 1.2])
     with c_focus:
         selected_folder = st.selectbox(
             "Focus folder",
             ["(All top-level folders)"] + [f["path"] for f in top_folders],
             key="arch_focus_folder",
         )
-    with c_sketch:
-        sketch = st.checkbox("Sketch style", value=True, key="arch_sketch", help="Hand-drawn look, like a whiteboard.")
     with c_files:
         files_per_folder = st.slider("Files shown per folder", 3, 30, 8, key="arch_files_per_folder")
+    with c_depth:
+        folder_depth = st.slider("Folder depth", 1, 6, 6 if selected_folder != "(All top-level folders)" else 3, key="arch_depth")
 
     focus_arg = None if selected_folder == "(All top-level folders)" else selected_folder
     focus_node = next((f for f in top_folders if f["path"] == focus_arg), None)
 
-    flow_code, node_map, flow_stats = _build_arch_flow(
-        repo_tree, focus_node, mode=mode, files_per_folder=files_per_folder
-    )
+    arch_graph, flow_stats = _build_arch_graph(repo_tree, focus_node, files_per_folder=files_per_folder, max_depth=folder_depth)
+    flow_code = ""
+    if _ARCH_CANVAS is None:  # mermaid is only needed for the static fallback
+        flow_code, _, _ = _build_arch_flow(repo_tree, focus_node, mode=mode, files_per_folder=files_per_folder)
     st.markdown(
         f'<div class="k-line k-muted">{flow_stats["folders"]} folders · {flow_stats["files"]} files shown'
         + (f' · {flow_stats["hidden"]} hidden (raise "Files shown per folder" or focus a folder)' if flow_stats["hidden"] else "")
@@ -975,12 +1083,11 @@ with tab_arch:
     )
 
     click = arch_canvas_view(
-        flow_code,
-        node_map,
+        arch_graph,
         mode=mode,
-        sketch=sketch,
         selected=st.session_state.get("arch_selected_file"),
-        height=560,
+        height=min(900, max(520, 300 + 22 * len(arch_graph["nodes"]))),
+        fallback_code=flow_code,
     )
     if isinstance(click, dict) and click.get("path") and click.get("ts") != st.session_state.get("_arch_click_ts"):
         st.session_state["_arch_click_ts"] = click["ts"]

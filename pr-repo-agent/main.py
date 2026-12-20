@@ -106,22 +106,48 @@ def _resolve_target(
 
 @app.command()
 def config(
-    gemini_key: str = typer.Option(..., prompt="Enter your GEMINI_API_KEY", hide_input=True),
-    zen_key: str = typer.Option("", prompt="Enter your OpenCode Zen API Key (optional, press Enter to skip)", hide_input=True),
-    github_token: str = typer.Option("", prompt="Enter your GitHub Token (optional, press Enter to skip)", hide_input=True),
+    gemini_key: str = typer.Option("", prompt="GEMINI_API_KEY (Google AI Studio, primary, Enter to skip)", hide_input=True),
+    groq_key: str = typer.Option("", prompt="GROQ_API_KEY (fast fallback, Enter to skip)", hide_input=True),
+    openrouter_key: str = typer.Option("", prompt="OPENROUTER_API_KEY (optional, Enter to skip)", hide_input=True),
+    nvidia_key: str = typer.Option("", prompt="NVIDIA_API_KEY (build.nvidia.com, optional, Enter to skip)", hide_input=True),
+    kilo_key: str = typer.Option("", prompt="KILO_API_KEY (optional, Enter to skip)", hide_input=True),
+    zen_key: str = typer.Option("", prompt="OpenCode Zen API key (optional, Enter to skip)", hide_input=True),
+    github_token: str = typer.Option("", prompt="GitHub token (Enter to skip)", hide_input=True),
 ):
-    """Saves your API keys globally to ~/.kensho/.env."""
+    """Saves your API keys globally to ~/.kensho/.env (keeps existing values for anything you skip)."""
     kensho_home = Path.home() / ".kensho"
     kensho_home.mkdir(parents=True, exist_ok=True)
     env_path = kensho_home / ".env"
 
-    lines = [
-        f"GEMINI_API_KEY={gemini_key.strip()}",
-        f"OPENCODE_ZEN_API_KEY={zen_key.strip()}",
-        f"GITHUB_TOKEN={github_token.strip()}",
-    ]
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    existing: dict[str, str] = {}
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                existing[k.strip()] = v.strip()
+    updates = {
+        "GEMINI_API_KEY": gemini_key, "GROQ_API_KEY": groq_key, "OPENROUTER_API_KEY": openrouter_key,
+        "NVIDIA_API_KEY": nvidia_key, "KILO_API_KEY": kilo_key, "OPENCODE_ZEN_API_KEY": zen_key, "GITHUB_TOKEN": github_token,
+    }
+    existing.update({k: v.strip() for k, v in updates.items() if v.strip()})  # blank input never erases a saved key
+    env_path.write_text("\n".join(f"{k}={v}" for k, v in existing.items()) + "\n", encoding="utf-8")
     console.print(f"[bold green]✓ Configuration saved successfully to {env_path}[/bold green]")
+    if existing.get("GEMINI_API_KEY"):
+        console.print("[yellow]Note:[/yellow] Google may use free-tier Gemini inputs to improve its products. "
+                      "For private/proprietary repositories put a provider that does not train on free data first, e.g. "
+                      "[cyan]KENSHO_PROVIDER_ORDER=groq,gemini[/cyan].")
+
+
+@app.command()
+def ui():
+    """Opens the Kensho UI for the repository in the current folder (no run is started)."""
+    _warn_if_partial_install()
+    console.print("[bold cyan]Opening Kensho UI at http://127.0.0.1:8501[/bold cyan] (Ctrl+C to stop)")
+    try:
+        subprocess.run(_streamlit_cmd(), cwd=PROJECT_ROOT, check=False,
+                       env={**os.environ, "KENSHO_TARGET_DIR": str(Path.cwd())})
+    except KeyboardInterrupt:
+        console.print("\n[dim]UI stopped.[/dim]")
 
 
 @app.command()
@@ -216,6 +242,17 @@ def _require_map(map_path: Path) -> None:
         raise typer.Exit(code=1)
 
 
+def _streamlit_cmd() -> list[str]:
+    """Local-only (E3) and with the Kensho theme forced, so colours never depend on the working directory."""
+    return [
+        sys.executable, "-m", "streamlit", "run", str(PROJECT_ROOT / "app.py"),
+        "--server.address", "127.0.0.1",
+        "--browser.gatherUsageStats", "false",
+        "--theme.base", "light",
+        "--theme.primaryColor", "#4186EC",
+    ]
+
+
 def _launch_ui(
     repo: str,
     number: int,
@@ -228,6 +265,7 @@ def _launch_ui(
 ):
     """Hands the request to the Streamlit app, which opens in the browser and runs it automatically."""
     _require_map(map_path)
+    _warn_if_partial_install()
     PENDING_RUN_PATH.parent.mkdir(parents=True, exist_ok=True)
     PENDING_RUN_PATH.write_text(
         json.dumps({
@@ -244,18 +282,35 @@ def _launch_ui(
     )
     console.print(f"[bold cyan]Opening Kensho UI for {repo} {item_type} #{number}...[/bold cyan] (Ctrl+C to stop)")
     try:
-        subprocess.run(
-            [sys.executable, "-m", "streamlit", "run", str(PROJECT_ROOT / "app.py")],
-            cwd=PROJECT_ROOT,
-            check=False,
-        )
+        subprocess.run(_streamlit_cmd(), cwd=PROJECT_ROOT, check=False)
     except KeyboardInterrupt:
         console.print("\n[dim]UI stopped.[/dim]")
 
 
+def _ensure_docker() -> None:
+    """Ask the user to start Docker BEFORE any LLM call is spent (CLI path)."""
+    from core.docker_check import docker_status
+    ok, msg = docker_status()
+    if not ok:
+        console.print(Panel(msg, title="Docker is not running", border_style="red"))
+        raise typer.Exit(code=1)
+
+
+def _warn_if_partial_install() -> None:
+    """`pip install .` copies only the .py modules. The UI needs components/, assets/ and .streamlit/ next to app.py."""
+    missing = [n for n in ("components/arch_canvas/index.html", ".streamlit/config.toml") if not (PROJECT_ROOT / n).exists()]
+    if missing:
+        console.print(Panel(
+            f"This copy of Kensho is missing UI files ({', '.join(missing)}), so the UI will look wrong "
+            "(red controls, no background, old graph). You probably installed with `pip install .`.\n"
+            "Fix: [cyan]pip uninstall -y kensho-agent[/cyan] then, from the cloned repo root, [cyan]pip install -e .[/cyan]",
+            title="Partial install detected", border_style="yellow"))
+
+
 def _ensure_api_keys() -> None:
-    """Pre-flight check: prompts or errors if GEMINI_API_KEY is missing."""
-    if not (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or os.getenv("OPENCODE_ZEN_API_KEY")):
+    """Pre-flight check: errors if no Kilo / Gemini / Zen key is set."""
+    from core.llm import has_llm_key
+    if not has_llm_key():
         console.print("[bold red]❌ No API keys detected![/bold red]")
         console.print("Please run [cyan]git kensho config[/cyan] first to set up your keys.")
         raise typer.Exit(code=1)
@@ -272,6 +327,7 @@ def _run(
 ):
     resolved_repo, resolved_dir, resolved_map, stack_path, last_run_path = _resolve_target(repo, repo_dir, map_path)
     if cli:
+        _ensure_docker()
         _execute_agent(resolved_repo, number, item_type, resolved_dir, resolved_map, max_retries, stack_path, last_run_path)
     else:
         _launch_ui(resolved_repo, number, item_type, resolved_dir, resolved_map, max_retries, stack_path, last_run_path)
@@ -310,6 +366,7 @@ def _execute_agent(
             "title": work_item.title,
             "body": work_item.body,
             "diff_summary": work_item.diff_summary,
+            "base_sha": getattr(work_item, "base_sha", ""),
             "repo_map_json": repo_map_json,
             "retry_count": 0,
             "max_retries": max_retries,
